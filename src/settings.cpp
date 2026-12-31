@@ -2,6 +2,7 @@
 #include "settings.h"
 #include "display.h"
 #include "esp_mac.h"
+#include "hal/inputs/touch_gesture.h"
 #include "idf/idf_wifi.h"
 #include "idf/launcher_platform.h"
 #include "mykeyboard.h"
@@ -60,6 +61,35 @@ JsonArray ensureWifiListInternal() {
     if (wifiList.isNull()) { wifiList = setting.createNestedArray("wifi"); }
     if (wifiList.isNull()) { log_e("ensureWifiList: failed to create wifi list"); }
     return wifiList;
+}
+
+// NVS and config.conf are merged on every boot, so the same SSID can end up in
+// the list twice (a copy from another device, a trailing-space twin, or the
+// old "myNetSSID" placeholder). Keep one entry per SSID, preferring the copy
+// that still has a password. The legacy placeholder pair is dropped entirely.
+void dedupeWifiList(JsonArray wifiList) {
+    if (wifiList.isNull()) return;
+
+    for (size_t i = wifiList.size(); i-- > 0;) {
+        JsonObject entry = wifiList[i].as<JsonObject>();
+        String ssid = entry.isNull() ? String() : entry["ssid"].as<String>();
+        String pwd = entry.isNull() ? String() : entry["pwd"].as<String>();
+
+        if (ssid.isEmpty() || (ssid == "myNetSSID" && (pwd.isEmpty() || pwd == "myNetPwd"))) {
+            wifiList.remove(i);
+            wifiListDirty = true;
+            continue;
+        }
+
+        for (size_t j = 0; j < i; j++) {
+            JsonObject other = wifiList[j].as<JsonObject>();
+            if (other.isNull() || other["ssid"].as<String>() != ssid) continue;
+            if (other["pwd"].as<String>().isEmpty() && !pwd.isEmpty()) other["pwd"] = pwd;
+            wifiList.remove(i);
+            wifiListDirty = true;
+            break;
+        }
+    }
 }
 
 JsonObject ensureKeyBindingObjectInternal() {
@@ -190,6 +220,12 @@ int applySettingsFromRoot(JsonObject setting) {
         log_i("applySettingsFromRoot: missing noDotFiles");
     }
 
+    if (setting["shrinkToFit"].is<bool>()) ShrinkToFit = setting["shrinkToFit"].as<bool>();
+    else {
+        count++;
+        log_i("applySettingsFromRoot: missing shrinkToFit");
+    }
+
     if (setting["autoBackup"].is<bool>()) autoBackup = setting["autoBackup"].as<bool>();
     else log_i("applySettingsFromRoot: missing autoBackup");
 
@@ -282,7 +318,18 @@ int applySettingsFromRoot(JsonObject setting) {
     if (setting["wifi"].is<JsonArray>()) {
         for (JsonObject wifiEntry : setting["wifi"].as<JsonArray>()) {
             if (wifiEntry["secure"].as<bool>()) {
-                wifiEntry["pwd"] = wifiPwdDecrypt(wifiEntry["pwd"].as<String>());
+                String decoded;
+                if (wifiPwdDecryptStored(wifiEntry["pwd"].as<String>(), decoded)) {
+                    wifiEntry["pwd"] = decoded;
+                } else {
+                    // Written by a build with a different WIFI_ENC_KEY (for
+                    // example config.conf carried over from another device).
+                    // Keep the SSID but drop the unreadable password so it is
+                    // not re-encrypted as if it were the plaintext, and force
+                    // a re-save so the stale ciphertext disappears.
+                    wifiEntry["pwd"] = "";
+                    ++count;
+                }
                 wifiEntry.remove("secure");
             } else if (!wifiEntry["ssid"].as<String>().isEmpty()) {
                 ++count; // plain-text entry — trigger re-save with encryption
@@ -314,6 +361,7 @@ void populateSettingsFromGlobals(JsonObject setting) {
     setting["DDLB"] = DDLB;
     setting["LauncherKeyLvl"] = LauncherKeyLvl;
     setting["noDotFiles"] = noDotFiles;
+    setting["shrinkToFit"] = ShrinkToFit;
     setting["autoBackup"] = autoBackup;
     setting["askSpiffs"] = askSpiffs;
     setting["bright"] = bright;
@@ -427,11 +475,20 @@ bool setWifiCredential(const String &ssidValue, const String &passwordValue, boo
     if (wifiList.isNull()) return false;
 
     JsonObject target;
-    for (JsonObject wifiEntry : wifiList) {
-        if (wifiEntry["ssid"].as<String>() == ssidValue) {
-            target = wifiEntry;
-            break;
+    for (size_t i = 0; i < wifiList.size();) {
+        JsonObject wifiEntry = wifiList[i].as<JsonObject>();
+        if (wifiEntry.isNull() || wifiEntry["ssid"].as<String>() != ssidValue) {
+            i++;
+            continue;
         }
+        if (target.isNull()) {
+            target = wifiEntry;
+            i++;
+            continue;
+        }
+        // Collapse duplicates that survived an NVS/config.conf merge.
+        wifiList.remove(i);
+        wifiListDirty = true;
     }
     if (target.isNull()) { target = wifiList.createNestedObject(); }
     if (target.isNull()) {
@@ -451,15 +508,18 @@ bool removeWifiCredential(const String &ssidValue) {
     JsonArray wifiList = ensureWifiListInternal();
     if (wifiList.isNull()) return false;
 
-    for (size_t i = 0; i < wifiList.size(); i++) {
+    bool removed = false;
+    for (size_t i = wifiList.size(); i-- > 0;) {
         if (wifiList[i]["ssid"].as<String>() == ssidValue) {
             wifiList.remove(i);
-            wifiListDirty = true;
-            saveConfigs();
-            return true;
+            removed = true;
         }
     }
-    return false;
+    if (removed) {
+        wifiListDirty = true;
+        saveConfigs();
+    }
+    return removed;
 }
 
 bool clearWifiCredentials() {
@@ -526,12 +586,18 @@ bool clearKeyBindings() {
 
 // Valid GPIOs for LauncherOnKey: -1 (disabled) plus either every pin up to
 // GPIO_NUM_MAX, or, when the board defines LAUNCHER_GPIO_KEYS (e.g.
-// LAUNCHER_GPIO_KEYS = {0, 2, 4, 12, 13}), only that explicit set.
+// LAUNCHER_GPIO_KEYS = {{"Up", 2}, {"Down", 13}}), only that explicit,
+// labeled set.
+struct LauncherGpioKey {
+    const char *label;
+    int pin;
+};
+
 std::vector<int> launcherOnKeyGpioOptions() {
     std::vector<int> pins = {-1};
 #if defined(LAUNCHER_GPIO_KEYS)
-    static constexpr int allowed[] = LAUNCHER_GPIO_KEYS;
-    for (int pin : allowed) pins.push_back(pin);
+    static constexpr LauncherGpioKey allowed[] = LAUNCHER_GPIO_KEYS;
+    for (const LauncherGpioKey &key : allowed) pins.push_back(key.pin);
 #else
     for (int pin = 0; pin < GPIO_NUM_MAX; pin++) pins.push_back(pin);
 #endif
@@ -542,7 +608,20 @@ static void selectLauncherOnKeyGpio() {
     std::vector<int> pins = launcherOnKeyGpioOptions();
     options.clear();
     for (int pin : pins) {
-        String label = pin < 0 ? "Disabled" : ("GPIO " + String(pin));
+        String label = "Disabled";
+        if (pin >= 0) {
+#if defined(LAUNCHER_GPIO_KEYS)
+            static constexpr LauncherGpioKey allowed[] = LAUNCHER_GPIO_KEYS;
+            for (const LauncherGpioKey &key : allowed) {
+                if (key.pin == pin) {
+                    label = String(key.label) + " (" + String(pin) + ")";
+                    break;
+                }
+            }
+#else
+            label = "GPIO " + String(pin);
+#endif
+        }
         options.push_back({label, [pin]() { LauncherOnKey = pin; }, _CLR_(LauncherOnKey, pin)});
     }
     loopOptions(options);
@@ -577,31 +656,36 @@ void settings_menu() {
                                    [=]() {
                  chargeMode();
                  returnToMenu = true;
-             }                                                 },
+             }                                                                                           },
 #endif
-            {"Brightness",
-                                   [=]() {
-                 setBrightnessMenu();
-                 saveConfigs();
-             }                                                 },
-            {"Dim time",
-                                   [=]() {
-                 setdimmerSet();
-                 saveConfigs();
-             }                                                 },
 #if !defined(E_PAPER_DISPLAY)
             {"UI Color",
                                    [=]() {
                  setUiColor();
                  saveConfigs();
-             }                                                 },
+             }                                                                                           },
 #endif
 #if !defined(LYLYGO_TDECK_PRO)
-            {"Orientation", [=]() {
+            {"Orientation",
+                                   [=]() {
                  gsetRotation(true);
                  saveConfigs();
-             }}
+             }                                                                                           },
 #endif
+            {"[" + String(bright) + "] Brightness",
+                                   [=]() {
+                 setBrightnessMenu();
+                 saveConfigs();
+             }                                                                                           },
+            {"[" + String(dimmerSet) + "] Dim time",
+                                   [=]() {
+                 setdimmerSet();
+                 saveConfigs();
+             }                                                                                           },
+            {ShrinkToFit ? "[x] Shrink to fit" : "[ ] Shrink to fit", [=]() {
+                 ShrinkToFit = !ShrinkToFit;
+                 saveConfigs();
+             }},
         };
         if (sdcardMounted) {
             options.push_back({onlyBins ? "[ ] See All Files" : "[x] See All Files", [=]() {
@@ -621,36 +705,46 @@ void settings_menu() {
                                askSpiffs = !askSpiffs;
                                saveConfigs();
                            }});
-        options.push_back(
-            {autoConnect ? "[x] Auto connect to known Wifi" : "[ ] Auto connect to known Wifi", [=]() {
-                 autoConnect = !autoConnect;
-                 saveConfigs();
-             }}
-        );
+        options.push_back({autoConnect ? "[x] Auto connect to Wifi" : "[ ] Auto connect to Wifi", [=]() {
+                               autoConnect = !autoConnect;
+                               saveConfigs();
+                           }});
         options.push_back({bootToApp ? "[ ] Boot to Launcher" : "[x] Boot to Launcher", [=]() {
                                bootToApp = !bootToApp;
                                saveConfigs();
                            }});
-        options.push_back({"[1+" + String(bootTimer) + "s] Boot Timer", [=]() {
+        options.push_back({"[" + String(bootTimer + 1) + "] Boot Timer (s)", [=]() {
                                setBootTimer();
                                saveConfigs();
                            }});
         // DDLB: Disable DeepSleep to Launcher Boot. This is a toggle for the user to choose whether to boot
         // into the launcher or not when waking from deep sleep.
-        options.push_back({DDLB ? "[ ] DeepSleep to Launcher" : "[x] DeepSleep to Launcher", [=]() {
+        options.push_back({DDLB ? "[ ] DeepSleep starts Launcher" : "[x] DeepSleep starts Launcher", [=]() {
                                DDLB = !DDLB;
                                saveConfigs();
                            }});
 #if defined(LAUNCHER_GPIO_KEYS)
-        options.push_back({"[" + String(LauncherOnKey) + "] Launch on Key Press", [=]() {
+        String launcherOnKeyLabel = "-";
+        if (LauncherOnKey > -1) {
+            launcherOnKeyLabel = String(LauncherOnKey);
+            static constexpr LauncherGpioKey allowed[] = LAUNCHER_GPIO_KEYS;
+            for (const LauncherGpioKey &key : allowed) {
+                if (key.pin == LauncherOnKey) {
+                    launcherOnKeyLabel = key.label;
+                    break;
+                }
+            }
+        }
+        options.push_back({"[" + launcherOnKeyLabel + "] GPIO on boot starts Launcher", [=]() {
                                selectLauncherOnKeyGpio();
                            }});
-        options.push_back({LauncherKeyLvl ? "[1] Key Level" : "[0] Key Level", [=]() {
-                               LauncherKeyLvl = !LauncherKeyLvl;
-                               saveConfigs();
-                           }});
+        if (LauncherOnKey >= 0) {
+            options.push_back({LauncherKeyLvl ? "[1] GPIO Level" : "[0] GPIO Level", [=]() {
+                                   LauncherKeyLvl = !LauncherKeyLvl;
+                                   saveConfigs();
+                               }});
+        }
 #endif
-        options.push_back({"Partition Manager", [=]() { partList(); }});
 #if defined(HAS_KEYBOARD)
         options.push_back({"Manage shortcuts", [=]() { manageKeyBindings(); }});
 #endif
@@ -670,12 +764,19 @@ void settings_menu() {
         // Only worth offering when the co-processor was latched off: clearing the
         // guard re-arms the bring-up, which only runs at boot, so reboot with it.
         if (!hostedWifiAvailable) {
+#if defined(M5STACK_COREP4X)
+            options.push_back({"Reset C6 guard", []() {
+                                   launcherWifiHostedResetGuard();
+                                   displayMsg("C6 retry enabled");
+                               }});
+#else
             options.push_back({"Retry WiFi Module", [=]() {
                                    launcherWifiHostedResetGuard();
                                    releaseHeapObjectsAndReboot();
                                }});
+#endif
         }
-        if (dev_mode) options.push_back({"Reset Configs/Wifi", factoryReset});
+        options.push_back({"Reset Configs/Wifi", factoryReset});
         options.push_back({"Restart", [=]() { return (void)releaseHeapObjectsAndReboot(); }});
         options.push_back({"Turn-off", [=]() { powerOff(); }});
 
@@ -733,7 +834,11 @@ int gsetRotation(bool set) {
     const int mountRotation = displayConfig.rotation;
     int result = mountRotation;
 
-    if (rotation > 3) {
+    // Selectable rotations live in the window ROT_OFFSET..ROT_OFFSET+3 -- the
+    // board's own rotation family (ROT_OFFSET is 0 for almost every board, see
+    // pre_compiler.h). Anything outside it is a stale value saved by a build
+    // with a different family, so fall back to the board's mounting rotation.
+    if (rotation < ROT_OFFSET || rotation > ROT_OFFSET + 3) {
         set = true;
         result = mountRotation;
     } else result = rotation;
@@ -741,24 +846,27 @@ int gsetRotation(bool set) {
     if (set) {
         const int DRV = (displayConfig.width < displayConfig.height) ? 1 : 0;
         const bool offerPortrait = panelWidth() >= 200 && panelHeight() >= 200;
+        // The four rotations this panel can take, in its own family.
+        const int landscapeA = DRV + ROT_OFFSET;
+        const int landscapeB = DRV + 2 + ROT_OFFSET;
+        const int portraitA = (DRV == 1 ? 0 : 1) + ROT_OFFSET;
+        const int portraitB = (DRV == 1 ? 2 : 3) + ROT_OFFSET;
         options = {
             {"Default (" + String(mountRotation) + ")", [&]() { result = mountRotation; }}
         };
         if (offerPortrait)
             options.push_back(
-                {"Portrait " + String(DRV == 1 ? 0 : 1),
-                 [&]() { result = (DRV == 1 ? 0 : 1); },
-                 _CLR_(rotation, (DRV == 1 ? 0 : 1))}
-            );
-        options.push_back({"Landscape " + String(DRV), [&]() { result = DRV; }, _CLR_(rotation, DRV)});
-        if (offerPortrait)
-            options.push_back(
-                {"Portrait " + String(DRV == 1 ? 2 : 3),
-                 [&]() { result = (DRV == 1 ? 2 : 3); },
-                 _CLR_(rotation, (DRV == 1 ? 2 : 3))}
+                {"Portrait " + String(portraitA), [&]() { result = portraitA; }, _CLR_(rotation, portraitA)}
             );
         options.push_back(
-            {"Landscape " + String(DRV + 2), [&]() { result = DRV + 2; }, _CLR_(rotation, (DRV + 2))}
+            {"Landscape " + String(landscapeA), [&]() { result = landscapeA; }, _CLR_(rotation, landscapeA)}
+        );
+        if (offerPortrait)
+            options.push_back(
+                {"Portrait " + String(portraitB), [&]() { result = portraitB; }, _CLR_(rotation, portraitB)}
+            );
+        options.push_back(
+            {"Landscape " + String(landscapeB), [&]() { result = landscapeB; }, _CLR_(rotation, landscapeB)}
         );
         loopOptions(options);
         rotation = result;
@@ -766,14 +874,14 @@ int gsetRotation(bool set) {
         // See the same block in main.cpp: the panel size is runtime state now.
         if (rotation & 0b1) {
 #if defined(HAS_TOUCH) && !defined(HAS_TOUCH_NO_BORDER)
-            tftHeight = displayConfig.width - (_fm * LH + 4);
+            tftHeight = displayConfig.width - TOUCH_FOOTER_HEIGHT;
 #else
             tftHeight = displayConfig.width;
 #endif
             tftWidth = displayConfig.height;
         } else {
 #if defined(HAS_TOUCH) && !defined(HAS_TOUCH_NO_BORDER)
-            tftHeight = displayConfig.height - (_fm * LH + 4);
+            tftHeight = displayConfig.height - TOUCH_FOOTER_HEIGHT;
 #else
             tftHeight = displayConfig.height;
 #endif
@@ -815,9 +923,18 @@ void setBrightnessMenu() {
 
     bool redraw = true;
     bool first_draw = true;
+#if defined(HAS_TOUCH)
+    TouchDragScope drag; // the finger moves the knob; Apply / outside the box are taps
+#endif
+#if defined(LAUNCHER_ROUND_DISPLAY) && defined(HAS_TOUCH)
+    uint32_t lastSlide = 0;
+#endif
     while (1) {
         if (redraw) {
             if (first_draw) {
+                tft->fillScreen(BGCOLOR);
+                drawTouchEsc();
+                TouchFooter();
                 tft->fillRoundRect(boxX, boxY, contentWidth, contentHeight, 5, BGCOLOR);
                 tft->drawRoundRect(boxX, boxY, contentWidth, contentHeight, 5, FGCOLOR);
                 first_draw = false;
@@ -829,10 +946,8 @@ void setBrightnessMenu() {
             );
 
             int indicatorX = trackX + (trackW * val) / 100;
-            tft->fillRect(trackX, trackY - 3, trackW, 3, BGCOLOR);
-            tft->fillRect(trackX, trackY + sliderH, trackW, 3, BGCOLOR);
-            tft->fillRect(trackX - radius - 2, trackY - 4, radius * 2, sliderH + 8, BGCOLOR);
-            tft->fillRect(trackX + trackW - radius + 2, trackY - 4, radius * 2, sliderH + 8, BGCOLOR);
+            // Erase the entire knob, including the last pixel at 100%.
+            tft->fillRect(trackX - radius - 2, trackY - 3, trackW + 2 * radius + 5, sliderH + 6, BGCOLOR);
             tft->drawRoundRect(trackX, trackY, trackW, sliderH, radius, ALCOLOR);
             int fillW = indicatorX - trackX;
 
@@ -842,8 +957,21 @@ void setBrightnessMenu() {
             tft->fillCircle(indicatorX, trackY + sliderH / 2, radius + 2, FGCOLOR);
 
             tft->setTextSize(_fp);
+#if defined(LAUNCHER_ROUND_DISPLAY) && defined(HAS_TOUCH)
+            tft->fillRoundRect(
+                boxX + contentWidth / 2 - 4 * LW * _fp,
+                trackY + sliderH + spacing - 2,
+                8 * LW * _fp,
+                hintHeight + 4,
+                (hintHeight + 4) / 2,
+                ALCOLOR
+            );
+            tft->setTextColor(BGCOLOR, ALCOLOR);
+            tft->drawCentreString("Apply", boxX + contentWidth / 2, trackY + sliderH + spacing, 1);
+#else
             tft->setTextColor(FGCOLOR, BGCOLOR);
             tft->drawCentreString("Sel to apply", boxX + contentWidth / 2, trackY + sliderH + spacing, 1);
+#endif
 
             setBrightness(val, false);
             tft->display();
@@ -856,7 +984,11 @@ void setBrightnessMenu() {
             const int touchY = touchPoint.y;
             touchPoint.Clear();
 
-            const int touchPadding = 10;
+#if defined(LAUNCHER_ROUND_DISPLAY)
+            const int touchPadding = 10; // the Apply pill sits just below the track
+#else
+            const int touchPadding = lineHeight + spacing; // the title and hint rows count as track
+#endif
             if (touchX >= boxX && touchX <= boxX + contentWidth && touchY >= trackY - touchPadding &&
                 touchY <= trackY + sliderH + touchPadding) {
                 int clampedX = touchX;
@@ -865,11 +997,19 @@ void setBrightnessMenu() {
                 int newVal = ((clampedX - trackX) * 100 + trackW / 2) / trackW;
                 newVal = (newVal / 5) * 5;
                 if (newVal > 100) newVal = 100;
-                if (newVal < 0) newVal = 0;
+                if (newVal < 5) newVal = 5; // 0% would leave a black screen
                 if (newVal != val) {
                     val = newVal;
                     redraw = true;
                 }
+#if defined(LAUNCHER_ROUND_DISPLAY) && defined(HAS_TOUCH)
+                lastSlide = launcherMillis();
+            } else if (launcherMillis() - lastSlide > 300) { // not a drag that slipped off the track
+                const bool inBox = touchX >= boxX && touchX <= boxX + contentWidth && touchY >= boxY &&
+                                   touchY <= boxY + contentHeight;
+                if (inBox && touchY > trackY + sliderH + touchPadding) SelPress = true;
+                else if (!inBox) EscPress = true;
+#endif
             }
         }
 #endif
@@ -881,7 +1021,7 @@ void setBrightnessMenu() {
         }
         if (check(PrevPress)) {
             val -= 5;
-            if (val < 0) val = 0;
+            if (val < 5) val = 5;
             redraw = true;
         }
         if (check(SelPress)) {
@@ -966,7 +1106,7 @@ void setUiColor() {
 **  set dimmerSet time
 **********************************************************************/
 void setdimmerSet() {
-    int time = 20;
+    int time = dimmerSet;
     options = {
         {"10s",     [&]() { time = 10; }, _CLR_(dimmerSet, 10)},
         {"15s",     [&]() { time = 15; }, _CLR_(dimmerSet, 15)},
@@ -1010,9 +1150,22 @@ void chargeMode() {
     vTaskDelay(pdTICKS_TO_MS(500));
     tft->fillScreen(BGCOLOR);
     unsigned long tmp = 0;
+    drawTouchEsc();
+    tft->setTextColor(FGCOLOR, BGCOLOR);
+    tft->setTextSize(_fp);
+    tft->drawCentreString("SEL to exit", tftWidth / 2, tftHeight - LH * _fp * 3, 1);
+    TouchFooter();
+    tft->display();
     while (!check(SelPress)) {
+        if (check(EscPress)) break;
+        launcherDelayMs(10);
         if (launcherMillis() - tmp > 5000) {
-            displayRedStripe(String(getBattery()) + " %", getComplementaryColor(BGCOLOR), ALCOLOR, false);
+            displayRedStripe(
+                String(getBattery()) + (isCharging() ? " % CHG" : " %"),
+                getComplementaryColor(BGCOLOR),
+                ALCOLOR,
+                false
+            );
             tmp = launcherMillis();
         }
     }
@@ -1047,6 +1200,7 @@ bool saveIntoNVS() {
     ok &= lnvs::setInt(h, "LauncherOnKey", LauncherOnKey);
     ok &= lnvs::setBool(h, "LauncherKeyLvl", LauncherKeyLvl);
     ok &= lnvs::setBool(h, "noDotFiles", noDotFiles);
+    ok &= lnvs::setBool(h, "stf", ShrinkToFit);
     ok &= lnvs::setBool(h, "autoBackup", autoBackup);
     ok &= lnvs::setBool(h, "askSpiffs", askSpiffs);
     ok &= lnvs::setInt(h, "rotation", rotation);
@@ -1089,10 +1243,10 @@ bool saveSessionToken(const String &token) {
 }
 
 bool saveWifiIntoNVS() {
-    if (!wifiListDirty) return true;
-
     JsonArray wifiList = ensureWifiListInternal();
     if (wifiList.isNull()) return false;
+    dedupeWifiList(wifiList);
+    if (!wifiListDirty) return true;
 
     lnvs::Handle nvsHandle("l_wifi", true);
     if (!nvsHandle) return false;
@@ -1134,6 +1288,7 @@ void defaultValues() {
     LauncherOnKey = -1;
     LauncherKeyLvl = false;
     noDotFiles = true;
+    ShrinkToFit = true;
     askSpiffs = true;
     autoBackup = true;
 #if defined(E_PAPER_DISPLAY)
@@ -1156,10 +1311,10 @@ void defaultValues() {
     dwn_path = "/downloads/";
 #if defined(HEADLESS)
     // SD Pins
-    _miso = 0;
-    _mosi = 0;
-    _sck = 0;
-    _cs = 0;
+    if (_miso < 0) _miso = 0;
+    if (_mosi < 0) _mosi = 0;
+    if (_sck < 0) _sck = 0;
+    if (_cs < 0) _cs = 0;
 #endif
     saveIntoNVS();
 }
@@ -1181,6 +1336,7 @@ bool getFromNVS() {
     lnvs::getInt(h, "LauncherOnKey", LauncherOnKey);
     lnvs::getBool(h, "LauncherKeyLvl", LauncherKeyLvl);
     lnvs::getBool(h, "noDotFiles", noDotFiles);
+    lnvs::getBool(h, "stf", ShrinkToFit);
     lnvs::getBool(h, "autoBackup", autoBackup);
     lnvs::getBool(h, "askSpiffs", askSpiffs);
     lnvs::getInt(h, "rotation", rotation);
@@ -1231,11 +1387,28 @@ bool getWifiFromNVS(bool mergeExisting) {
 
         uint8_t isSecure = 0;
         nvs_get_u8(handle.raw(), ("b_" + suffix).c_str(), &isSecure);
-        if (isSecure) pwdValue = wifiPwdDecrypt(pwdValue);
+        if (isSecure) {
+            String decoded;
+            if (wifiPwdDecryptStored(pwdValue, decoded)) {
+                pwdValue = decoded;
+            } else {
+                // NVS was written by a build with a different WIFI_ENC_KEY.
+                // Keep a good password already loaded from config.conf;
+                // otherwise store the SSID without one so it can be entered
+                // again instead of re-encrypting the ciphertext.
+                String existing;
+                if (getWifiCredential(ssid, existing) && !existing.isEmpty()) {
+                    launcherConsolePrintf("SSID: %s (password kept from config.conf)\n", ssid.c_str());
+                    continue;
+                }
+                pwdValue = "";
+            }
+        }
 
         setWifiCredential(ssid, pwdValue, false);
         launcherConsolePrintf("SSID: %s\n", ssid.c_str());
     }
+    dedupeWifiList(wifiList);
     return true;
 }
 
@@ -1310,15 +1483,10 @@ void saveConfigs() {
 
     populateSettingsFromGlobals(setting);
 
-    // Ensure wifi array has at least a placeholder entry
-    JsonArray wifiList = setting["wifi"].as<JsonArray>();
-    if (!wifiList.isNull() && wifiList.size() == 0) {
-        JsonObject wifiObj = wifiList.add<JsonObject>();
-        if (!wifiObj.isNull()) {
-            wifiObj["ssid"] = ssid.length() == 0 ? "myNetSSID" : ssid;
-            wifiObj["pwd"] = pwd.length() == 0 ? "myNetPwd" : pwd;
-        }
-    }
+    // An empty list is valid: WiFi is optional, and seeding it with a fake
+    // "myNetSSID" entry made that placeholder look like a saved network and
+    // kept coming back after every reset. Just collapse duplicates here.
+    dedupeWifiList(setting["wifi"].as<JsonArray>());
 
     // Encrypt wifi passwords before writing to SD
     {

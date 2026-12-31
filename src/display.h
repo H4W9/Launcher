@@ -42,6 +42,18 @@
 inline int16_t panelWidth() { return displayConfig.width; }
 inline int16_t panelHeight() { return displayConfig.height; }
 
+// Touch boards with a footer: the height reserved below tftHeight for the
+// <<< SEL >>> footer (default: one text line). Large panels raise it for a
+// finger-sized target without growing the UI font.
+#ifndef TOUCH_FOOTER_HEIGHT
+#define TOUCH_FOOTER_HEIGHT (_fm * LH + 4)
+#endif
+// Gap between drawOptions rows; each row's touch target covers half of the gap
+// above and below it. Large touch panels raise it.
+#ifndef TOUCH_ROW_SPACING
+#define TOUCH_ROW_SPACING 4
+#endif
+
 // Declaração dos objetos TFT
 extern tft_display *tft;
 
@@ -81,8 +93,11 @@ uint16_t getComplementaryColor(uint16_t color);
 // the screen to go dark anyway — see chargeMode().
 void displayRedStripe(
     const String &text, uint16_t fgcolor = getComplementaryColor(BGCOLOR), uint16_t bgcolor = ALCOLOR,
-    bool keepAwake = true
+    bool keepAwake = true, int yPos = -1
 );
+
+// The WebUI "server running" screen (webInterface.cpp).
+void displayWebUiInfo(const String &ip);
 
 void displayMsg(String txt, bool waitKeyPress = false); // Red Stripe + wait/delay
 
@@ -100,6 +115,7 @@ struct Opt_Coord {
     uint16_t boxH = 0;
     uint16_t fgcolor = FGCOLOR;
     uint16_t bgcolor = BGCOLOR;
+    uint8_t textSize = 0; // font the label was drawn in (0: the current one)
 };
 void displayScrollingText(const String &text, Opt_Coord &coord);
 
@@ -112,7 +128,9 @@ Opt_Coord drawOptions(
 
 void drawDeviceBorder();
 
-void drawBatteryStatus(uint8_t bat);
+void drawBatteryStatus(uint8_t bat, bool charging = false);
+
+bool drawStatusIcons(bool reset);
 
 void drawWifiStatus(bool hasBattery = false);
 
@@ -130,6 +148,9 @@ std::vector<MenuOptions> &launcherBootAppShortcuts();
 
 void TouchFooter(uint16_t color = FGCOLOR);
 
+// "[ESC]" in the top-right corner, over the touch Esc area (touchHeatMap).
+void drawTouchEsc();
+
 void TouchFooter2(uint16_t color = FGCOLOR);
 
 // Draw a single character at x,y in explicit colours, leaving the current text
@@ -141,5 +162,38 @@ void drawCharAt(int32_t x, int32_t y, char c, uint16_t fg, uint16_t bg);
 void tftprintln(const String &txt, int margin, int numlines = 0);
 
 void tftprint(const String &txt, int margin, int numlines = 0);
+
+#if defined(LAUNCHER_ROUND_DISPLAY)
+// display_round.cpp: layouts for fully round panels. Geometry is the circle
+// inscribed in tftWidth x tftHeight.
+int roundHalfChord(int y);       // half the visible width at row y
+int roundBandHalf(int y, int h); // same, for the narrower end of rows y..y+h
+bool roundBackHit(int x, int y); // the top band every round screen uses as Back
+void roundBackButton(uint16_t fg, uint16_t bg);
+bool roundSelectHit(int x, int y); // the bottom band, Select where roundSelectButton is drawn
+void roundSelectButton(uint16_t fg, uint16_t bg);
+void roundScreenFrame(uint16_t color);
+void roundCentreLine(const String &s, int y, uint8_t size, uint16_t fg, uint16_t bg);
+void roundDrawMainMenu(std::vector<MenuOptions> &opt, int index, bool full);
+bool roundMainMenuCenterHit(int x, int y);
+void roundStatusOrigin(int &bx, int &by);
+Opt_Coord roundDrawOptions(
+    int index, std::vector<Option> &opt, std::vector<MenuOptions> &t_menu, uint16_t fg, uint16_t bg, bool full
+);
+void roundDisplayCurrentVersion(
+    const String &name, const String &author, const String &version, const String &published_at,
+    int versionIndex, int count
+);
+void roundVersionButton(int &x, int &y, int &w, int &h);
+void roundVersionsTouch(int x, int y);
+void roundProgress(size_t progress, size_t total);
+void roundBootCardsArea(int row, int boxH, int &x, int &y, int &w);
+// On-screen keyboard for round panels (keyboard() hands off to it): same
+// contract, returns String(KEY_ESCAPE) when cancelled.
+String roundKeyboard(const String &text, int maxSize, const String &title);
+#endif
+
+// Screen-sized frame: the rounded rectangle, or a ring on round panels.
+void drawScreenFrame(uint16_t color);
 
 #endif

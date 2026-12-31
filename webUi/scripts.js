@@ -53,7 +53,8 @@ function loadNvs() {
         const inps = 'style="width:220px;background:#303134;color:#0d0;border:1px solid #0d0;padding:2px"';
         let h = '';
         for (const ns in _nvsData) {
-            h += '<h3 style="margin:8px 0 4px;color:#0d0">' + ns + '</h3>';
+            h += '<h3 style="margin:8px 0 4px;color:#0d0">' + ns +
+                ' <span title="Delete namespace" style="cursor:pointer" onclick="deleteNvsNamespace(\'' + ns + '\')">&#128465;</span></h3>';
             _nvsData[ns].forEach(f => {
                 const id = _nvsId(ns, f.k);
                 h += '<div style="margin:4px 0"><label style="display:inline-block;width:150px;font-size:0.9em">' + f.k + ':</label>';
@@ -70,6 +71,14 @@ function loadNvs() {
         }
         _('nvs-body').innerHTML = h;
     };
+    x.send();
+}
+function deleteNvsNamespace(ns) {
+    if (ns === 'launcher') { window.alert('The launcher namespace cannot be deleted.'); return; }
+    if (!confirm('Erase the entire "' + ns + '" namespace? This cannot be undone.')) return;
+    const x = new XMLHttpRequest();
+    x.open('DELETE', '/nvs?ns=' + encodeURIComponent(ns));
+    x.onload = () => { _('status').innerHTML = x.responseText === 'OK' ? 'Namespace erased!' : x.responseText; loadNvs(); };
     x.send();
 }
 function eraseBleBonds() {
@@ -799,14 +808,20 @@ function pmanUsageBar(data) {
         `<span><i class="pman-dot pman-free"></i>Free</span>` +
         `<span><i class="pman-dot pman-sys"></i>System</span></div>`;
 }
-function pmanRowActions(e) {
+function pmanRowActions(e, sdBackups = true) {
     let a = `<span style="cursor:pointer" onclick="pmanDetails(${e.offset})" title="Details">&#8505;</span>`;
+    if (e.type === 0 && sdBackups) {
+        // APP backups are read-only and safe even for protected/running slots.
+        a += `&nbsp;<span style="cursor:pointer" onclick="pmanBackup('${e.label}')" title="Backup">&#128190;</span>`;
+    }
     if (e.protected) return a;
     a += `&nbsp;<span style="cursor:pointer" onclick="pmanResize(${e.offset})" title="Resize">&#8596;</span>`;
-    if (e.type === 1) {
+    if (e.type === 1 && sdBackups) {
         a += `&nbsp;<span style="cursor:pointer" onclick="pmanBackup('${e.label}')" title="Backup">&#128190;</span>` +
-             `&nbsp;<span style="cursor:pointer" onclick="pmanRestore('${e.label}')" title="Restore">&#8635;</span>` +
-             `&nbsp;<span style="cursor:pointer" onclick="pmanFormat(${e.offset},'${e.label}')" title="Format">&#9099;</span>`;
+             `&nbsp;<span style="cursor:pointer" onclick="pmanRestore('${e.label}')" title="Restore">&#8635;</span>`;
+    }
+    if (e.type === 1) {
+        a += `&nbsp;<span style="cursor:pointer" onclick="pmanFormat(${e.offset},'${e.label}')" title="Format">&#9099;</span>`;
     }
     a += `&nbsp;<span style="cursor:pointer" onclick="pmanDelete(${e.offset},'${e.label}')" title="Remove">&#128465;</span>`;
     return a;
@@ -832,7 +847,7 @@ function pmanRender(data) {
             `<br><span style="color:var(--dim);font-size:.75rem">Data partition: ${e.dataLabels.join(', ')}</span>` :
             (e.type === 0 ? `<br><span style="color:var(--dim);font-size:.75rem">No data partition</span>` : '');
         const label = `<b>${e.label}</b> <span style="color:var(--dim);font-size:.75rem">${e.typeName}/${e.subtypeName}</span>${badges}${appInfo}${dataInfo}`;
-        const actions = pmanRowActions(e);
+        const actions = pmanRowActions(e, data.sdBackups);
         table += `<tr><td>${label}</td><td class="sz">${pmanSize(e.size)}</td><td class="ac">${actions}</td>` +
             `<td class="mb"><button onclick="toggleRow(this)">&#8942;</button></td></tr>\n` +
             `<tr class="mrow" style="display:none"><td colspan="4"><span style="color:var(--dim);font-size:.75rem">${pmanSize(e.size)}</span>&nbsp;&nbsp;${actions}</td></tr>\n`;
@@ -920,9 +935,23 @@ function pmanDiscard() {
     partitionsPost({ action: 'discard' }, () => loadPartitions());
 }
 function pmanBackup(label) {
-    partitionsPost({ action: 'backup', label }, (xhr) => {
-        const res = JSON.parse(xhr.responseText);
-        _("status").innerHTML = 'Backup saved: ' + res.path;
+    httpRequest("GET", "/partitions?list=backups&label=" + encodeURIComponent(label), {
+        onload: (xhr) => {
+            let overwrite = false;
+            if (xhr.status === 200) {
+                const list = (JSON.parse(xhr.responseText).backups) || [];
+                if (list.some((b) => b.path === `/bkp/${label}.bin`)) {
+                    if (!confirm(`Backup file "/bkp/${label}.bin" already exists.\n\nOverwrite it?`)) return;
+                    overwrite = true;
+                }
+            }
+            const params = { action: 'backup', label };
+            if (overwrite) params.overwrite = 1;
+            partitionsPost(params, (xhr) => {
+                const res = JSON.parse(xhr.responseText);
+                _("status").innerHTML = 'Backup saved: ' + res.path;
+            });
+        }
     });
 }
 function pmanRestore(label) {

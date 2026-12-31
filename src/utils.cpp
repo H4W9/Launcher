@@ -1,66 +1,48 @@
 #include "utils.h"
 #include "display.h"
-#include "esp_wifi.h"
+#include "idf/idf_wifi.h"
+#include "mykeyboard.h"
 #include "settings.h"
 #include <SD.h>
 #include <SD_MMC.h>
 #include <esp_heap_caps.h>
 #include <globals.h>
+#if defined(BOARD_SDMMC_POWER_CHANNEL)
+#include <esp32-hal-ldo.h>
+#endif
 /*********************************************************************
 ** Function: touchHeatMap
 ** Touchscreen Mapping, include this function after reading the touchPoint
 **********************************************************************/
-void touchHeatMap(struct LTouchPoint t) {
-    int third_x = tftWidth / 3;
-    int third_y = tftHeight / 3;
-
-#if 1
+/*
+                    Touch area Map
+            ________________________________ 0
+            |______________________|_Esc__| Top right corner: one text line, 6 characters
+            |_____________________________|
+            |_____________________________|
+            |_____________________________|
+            |_____________________________| tftHeight
+            |__Prev___|___Sel___|__Next___| the TouchFooter (TOUCH_FOOTER_HEIGHT)
+            0         L third_x |         |
+                                Lthird_x*2|
+                                          Lthird_x*3
+*/
+bool touchHeatMap(struct LTouchPoint t) {
+    const int third_x = tftWidth / 3;
 #if !defined(HAS_TOUCH_NO_BORDER)
-    if (t.x > third_x * 0 && t.x < third_x * 1 && t.y > tftHeight - LH * _fm * 2) PrevPress = true;
-    if (t.x > third_x * 1 && t.x < third_x * 2 && t.y > tftHeight - LH * _fm * 2) SelPress = true;
-    if (t.x > third_x * 2 && t.y > tftHeight - LH * _fm * 2) NextPress = true;
+    // Only the drawn footer is a navigation key: the rows above it belong to the screen.
+    if (t.y >= tftHeight) {
+        if (t.x < third_x) PrevPress = true;
+        else if (t.x < 2 * third_x) SelPress = true;
+        else NextPress = true;
+        return true;
+    }
 #endif
-    // if (t.x > third_x * 0 && t.x < third_x * 1 && t.y < LH * _fm * 4) EscPress = true;
-    if (t.x > (tftWidth - LW * _fm * 6) && t.y < LH * _fm * 3) EscPress = true;
-
-    /*
-                        Touch area Map
-                ________________________________ 0
-                |______________________|_Esc__| Top Right corner, 3 lines height, 6 characters width
-                |______________________|_Esc__|
-                |_____________________________|
-                |_____________________________|
-                |_____________________________|
-                |_____________________________|
-                |__Prev___|___Sel___|__Next___| 2 Characters height area where the touchFooter is drawn
-                0         L third_x |         |
-                                    Lthird_x*2|
-                                              Lthird_x*3
-    */
-
-#else
-    if (t.x > third_x * 0 && t.x < third_x * 1 && t.y > third_y) PrevPress = true;
-    if (t.x > third_x * 1 && t.x < third_x * 2 && ((t.y > third_y && t.y < third_y * 2) || t.y > tftHeight))
-        SelPress = true;
-    if (t.x > third_x * 2 && t.x < third_x * 3) NextPress = true;
-    if (t.x > third_x * 0 && t.x < third_x * 1 && t.y < third_y) EscPress = true;
-    if (t.x > third_x * 1 && t.x < third_x * 2 && t.y < third_y) UpPress = true;
-    if (t.x > third_x * 1 && t.x < third_x * 2 && t.y > third_y * 2 && t.y < third_y * 3) DownPress = true;
-    /*
-                        Touch area Map
-                ________________________________ 0
-                |   Esc   |   UP    |         |
-                |_________|_________|         |_> third_y
-                |         |   Sel   |         |
-                |         |_________|  Next   |_> third_y*2
-                |  Prev   |  Down   |         |
-                |_________|_________|_________|_> third_y*3
-                |__Prev___|___Sel___|__Next___| 20 pixel touch area where the touchFooter is drawn
-                0         L third_x |         |
-                                    Lthird_x*2|
-                                              Lthird_x*3
-    */
+#if !defined(LAUNCHER_ROUND_DISPLAY) // round screens: top band / edge swipe is Back
+    // The [ESC] label drawTouchEsc() and borderless lists put in the top-right corner.
+    if (t.x > tftWidth - RES - LW * _fm * 6 && t.y < LH * _fm + 8) EscPress = true;
 #endif
+    return false;
 }
 
 // Prefer PSRAM (isolates ArduinoJson churn from the internal heap), fall back
@@ -113,8 +95,13 @@ bool releaseHeapObjectsAndReboot(void) {
     }
     rebootInProgress = true;
 
-    if (xHandle != nullptr) vTaskSuspend(xHandle);
-    esp_wifi_stop();
+    if (xHandle != nullptr) {
+        // Not in the middle of a poll: it could hold the I2C lock reboot() needs on some boards.
+        launcherInputLock();
+        vTaskSuspend(xHandle);
+        launcherInputUnlock();
+    }
+    launcherWifiStop();
 
     doc.clear();
     doc.shrinkToFit();
@@ -127,6 +114,12 @@ bool releaseHeapObjectsAndReboot(void) {
     settings.shrinkToFit();
 
     SDM.end();
+#if defined(BOARD_SDMMC_POWER_CHANNEL)
+    // SD_MMC.end() leaves the LDO feeding the SD pins off, and no reset turns it back on.
+    // Firmware using the card over SPI does not know about it, so hand the pins over powered.
+    ldo_channel_handle_t sdIoLdo = nullptr;
+    ldoAcquireChannel(BOARD_SDMMC_POWER_CHANNEL, 3300, false, &sdIoLdo);
+#endif
     options.clear();
 
     fileToCopy = "";

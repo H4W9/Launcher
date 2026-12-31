@@ -1,8 +1,8 @@
 #include "serial_console.h"
 
 #include "app_registry.h"
+#include "idf/idf_network.h"
 #include "idf/idf_update.h"
-#include "idf/idf_wifi.h"
 #include "idf/launcher_platform.h"
 #include "install_shared.h"
 #include "nvs_helpers.h"
@@ -36,6 +36,8 @@
 //   flash firmware <name> <size>                  reserve space, reply "READY <size>", then
 //                                                  read <size> raw bytes from Serial and
 //                                                  install/boot them as a new app
+//   flash overwrite <name> <size>                 same, but reuse the slot <name> already
+//                                                  uses (grow/move it) instead of prompting
 //   wifi auto                                     connect to the first scanned network with
 //                                                  saved credentials, else print the scan
 //   wifi scan                                     scan and list nearby networks
@@ -43,6 +45,8 @@
 //   wifi disconnect                                disconnect and stop the WiFi radio
 //   wifi add <SSID> <PWD>                          save a network without connecting to it
 //   wifi del <SSID>                                remove one saved network
+//                                                  (wrap SSID/PWD in "double quotes" if they
+//                                                  contain spaces; \" and \\ escape inside)
 //   wifi clear                                     remove all saved networks
 //   wifi list                                      list saved networks, same format as "wifi
 //                                                  scan" but rssi=0; auth is "unknown" for
@@ -84,13 +88,28 @@ static std::vector<String> splitTokens(const String &line) {
     }
     clean.trim();
 
+    // A token starting with '"' runs to the closing '"' and may contain spaces
+    // (SSIDs like "My Home WiFi"); inside it, \" and \\ are escapes. Quotes
+    // elsewhere in a token are literal, so unquoted passwords keep working.
     int start = 0;
     int len = static_cast<int>(clean.length());
     while (start < len) {
         while (start < len && clean[start] == ' ') start++;
+        if (start >= len) break;
+        if (clean[start] == '"') {
+            String token;
+            int i = start + 1;
+            while (i < len && clean[i] != '"') {
+                if (clean[i] == '\\' && i + 1 < len && (clean[i + 1] == '"' || clean[i + 1] == '\\')) i++;
+                token += clean[i++];
+            }
+            tokens.push_back(token);
+            start = i + 1;
+            continue;
+        }
         int end = start;
         while (end < len && clean[end] != ' ') end++;
-        if (end > start) tokens.push_back(clean.substring(start, end));
+        tokens.push_back(clean.substring(start, end));
         start = end;
     }
     return tokens;
@@ -400,7 +419,7 @@ static void handlePartitionCommand(const std::vector<String> &tokens) {
     launcherConsolePrintln("ERR unknown partition subcommand");
 }
 
-static void handleFlashCommand(const String &name, uint32_t size) {
+static void handleFlashCommand(const String &name, uint32_t size, bool overwrite) {
     if (size == 0) {
         launcherConsolePrintln("ERR invalid size");
         return;
@@ -413,12 +432,33 @@ static void handleFlashCommand(const String &name, uint32_t size) {
         return;
     }
 
-    String label = launcherInstallNextAppLabel(table, name);
-    std::vector<LauncherInstallDataPartition> dataPartitions; // app image only, no data partitions
     LauncherPartitionEntry appEntry;
-    if (!launcherSelectInstallLayout(table, size, label, dataPartitions, appEntry, error)) {
-        launcherConsolePrintf("ERR %s\n", error.c_str());
-        return;
+    if (overwrite) {
+        // Reuse the slot a previous push of this name used, growing it into adjacent
+        // free space when the image got bigger. A host on the other end of a serial
+        // link can't answer the on-device "which partition to replace?" menu, so this
+        // falls back to free space and fails instead of prompting.
+        String label = launcherPartitionSanitizedAppLabelBase(name);
+        const LauncherPartitionEntry *old = launcherPartitionFindByLabel(table, label.c_str());
+        if (old && launcherPartitionIsReplaceableApp(*old)) {
+            if (old->size >= size) appEntry = *old;
+            else launcherPartitionRemoveEntryByOffset(table, old->offset);
+        } else {
+            label = launcherInstallNextAppLabel(table, name);
+        }
+        if (appEntry.size == 0 &&
+            (!launcherPartitionCreateOtaApp(table, size, label.c_str(), &appEntry, &error) ||
+             !launcherPartitionValidate(table, &error))) {
+            launcherConsolePrintf("ERR no space for app: %s\n", error.c_str());
+            return;
+        }
+    } else {
+        String label = launcherInstallNextAppLabel(table, name);
+        std::vector<LauncherInstallDataPartition> dataPartitions; // app image only, no data partitions
+        if (!launcherSelectInstallLayout(table, size, label, dataPartitions, appEntry, error)) {
+            launcherConsolePrintf("ERR %s\n", error.c_str());
+            return;
+        }
     }
 
     // Tell the host it's safe to start streaming the raw firmware bytes now.
@@ -454,6 +494,12 @@ static void handleFlashCommand(const String &name, uint32_t size) {
         }
         written += got;
         launcherConsolePrintf("ACK %u/%u\n", static_cast<unsigned>(written), static_cast<unsigned>(size));
+        // Let IDLE0 run on this core between chunks. On some builds the receive loop
+        // keeps this task busy for the whole transfer, so the task watchdog fires
+        // mid-upload ("IDLE0 (CPU 0)" starved by "SerialConsole") and aborts a large
+        // image part-way through. One tick per 2 KB chunk adds well under a second
+        // to a 1.9 MB transfer and keeps the watchdog fed.
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
     if (ok) ok = launcherRawUpdateEnd();
     if (ok) ok = launcherPartitionWriteGeneratedTable(table, &error);
@@ -659,6 +705,13 @@ static void handleWifiListCommand() {
 
 static void handleWifiCommand(const std::vector<String> &tokens) {
     const String &sub = tokens[1];
+#if defined(M5STACK_COREP4X)
+    if ((sub.equalsIgnoreCase("auto") || sub.equalsIgnoreCase("scan") || sub.equalsIgnoreCase("connect")) &&
+        !p4xEnableWifi()) {
+        launcherConsolePrintln("ERR A172 C6 unavailable");
+        return;
+    }
+#endif
     if (sub.equalsIgnoreCase("auto")) {
         handleWifiAutoCommand();
     } else if (sub.equalsIgnoreCase("scan")) {
@@ -680,7 +733,11 @@ static void handleWifiCommand(const std::vector<String> &tokens) {
         // flashing esp_hosted firmware onto the co-processor, otherwise the
         // guard keeps skipping bring-up forever.
         launcherWifiHostedResetGuard();
+#if defined(M5STACK_COREP4X)
+        launcherConsolePrintln("OK guard cleared, select C6 Wi-Fi to retry");
+#else
         launcherConsolePrintln("OK hosted guard cleared, reboot to probe again");
+#endif
     } else {
         launcherConsolePrintln("ERR unknown wifi subcommand");
     }
@@ -799,7 +856,7 @@ static void handleCalibrateCommand(const std::vector<String> &tokens) {
 }
 #endif
 
-#if defined(SDIO2_CLK)
+#if defined(SDIO2_CLK) && !defined(M5STACK_COREP4X)
 static void printSdioPin(const char *key) {
     lnvs::Handle h(SDIO_OVERRIDE_NVS_NS, false);
     int value;
@@ -888,9 +945,10 @@ static void printHelp() {
     launcherConsolePrintln("  partition edit <label> <offset> <size>");
     launcherConsolePrintln("  partition create <type> <subtype> <label> <size>");
     launcherConsolePrintln("  flash firmware <name> <size>");
+    launcherConsolePrintln("  flash overwrite <name> <size>");
     launcherConsolePrintln("  wifi auto");
     launcherConsolePrintln("  wifi scan");
-    launcherConsolePrintln("  wifi connect <SSID> [PWD]");
+    launcherConsolePrintln("  wifi connect <SSID> [PWD]  (quote SSID/PWD with spaces: \"My WiFi\")");
     launcherConsolePrintln("  wifi disconnect");
     launcherConsolePrintln("  wifi add <SSID> <PWD>");
     launcherConsolePrintln("  wifi del <SSID>");
@@ -899,7 +957,9 @@ static void printHelp() {
     launcherConsolePrintln("  wifi hosted retry");
     launcherConsolePrintln("  settings get");
     launcherConsolePrintln("  settings set <json>");
-#if defined(SDIO2_CLK)
+#if defined(M5STACK_COREP4X)
+    launcherConsolePrintln("  network");
+#elif defined(SDIO2_CLK)
     launcherConsolePrintln("  sdio show");
     launcherConsolePrintln("  sdio set <clk> <cmd> <d0> <d1> <d2> <d3> <rst>");
     launcherConsolePrintln("  sdio reset");
@@ -928,7 +988,11 @@ static void handleSerialCommand(const String &line) {
     } else if (
         cmd.equalsIgnoreCase("flash") && tokens.size() >= 4 && tokens[1].equalsIgnoreCase("firmware")
     ) {
-        handleFlashCommand(tokens[2], parseNumber(tokens[3]));
+        handleFlashCommand(tokens[2], parseNumber(tokens[3]), false);
+    } else if (
+        cmd.equalsIgnoreCase("flash") && tokens.size() >= 4 && tokens[1].equalsIgnoreCase("overwrite")
+    ) {
+        handleFlashCommand(tokens[2], parseNumber(tokens[3]), true);
     } else if (cmd.equalsIgnoreCase("wifi") && tokens.size() >= 2) {
         handleWifiCommand(tokens);
     } else if (cmd.equalsIgnoreCase("settings") && tokens.size() >= 2 && tokens[1].equalsIgnoreCase("get")) {
@@ -941,7 +1005,17 @@ static void handleSerialCommand(const String &line) {
     } else if (cmd.equalsIgnoreCase("calibrate")) {
         handleCalibrateCommand(tokens);
 #endif
-#if defined(SDIO2_CLK)
+#if defined(M5STACK_COREP4X)
+    } else if (cmd.equalsIgnoreCase("network")) {
+        const auto ip = p4xEthernetIp();
+        launcherConsolePrintf("Ethernet: %s\n", ip.empty() ? "no lease" : ip.c_str());
+        launcherConsolePrintf(
+            "C6: %s\n",
+            !hostedWifiAvailable        ? "inactive"
+            : launcherWifiIsConnected() ? launcherWifiLocalIp().c_str()
+                                        : "no station IP"
+        );
+#elif defined(SDIO2_CLK)
     } else if (cmd.equalsIgnoreCase("sdio") && tokens.size() >= 2) {
         handleSdioCommand(tokens);
 #endif
@@ -965,7 +1039,7 @@ void taskSerialConsole(void *parameter) {
                 buffer = "";
                 line.trim();
                 if (line.length() > 0) handleSerialCommand(line);
-                // Stop draining here: a just-handled "flash firmware" command may have
+                // Stop draining here: a just-handled "flash" command may have
                 // already consumed the binary payload directly from Serial; re-checking
                 // Serial.available() from the top keeps that byte stream untouched by
                 // this line-oriented reader.

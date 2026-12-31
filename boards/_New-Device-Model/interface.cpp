@@ -20,10 +20,9 @@
 //     return cfg;
 // }
 
-// For HAS_2_BUTTONS with BUTTONS_IDF_COMPONENT=1 set (needs
-// lib_deps = https://github.com/bmorcelli/ESP32_Button): btn1 short click ->
-// Next, double click or hold -> Sel; btn2 short click -> Prev, double click
-// or hold -> Esc.
+// For HAS_2_BUTTONS with BUTTONS_IDF_COMPONENT=1 set
+// btn1 short click -> Next, double click or hold -> Sel;
+// btn2 short click -> Prev, double click or hold -> Esc.
 // #include "hal/device.h"
 // #include "hal/inputs/buttons.h"
 // call hal_buttons_init_2(DeviceButtons{BTN1, BTN2}, 600) from _setup_gpio()
@@ -46,7 +45,8 @@
 // every InputHandler() cycle.
 
 // For HAS_TOUCH with any TOUCH_CTRL_* set (XPT2046, GT911, CST8XX, FT6X36,
-// GT9895, HI8561 -- see src/hal/README.md for which chip each one is):
+// GT9895, HI8561, AXS5106L, GT1151 -- see src/hal/README.md for which chip each one
+// is):
 // #include "hal/device.h"
 // #include "hal/inputs/touch.h"
 // static DeviceTouch touchCfg() {
@@ -126,6 +126,18 @@ int getBattery() {
     return 0;
 }
 
+/***************************************************************************************
+** Function name: isCharging()
+** location: display.cpp
+** Description:   true while charging: draws a bolt on the battery icon. Optional, the
+**                 weak default returns false (e.g. a plain ANALOG_BAT_PIN divider).
+***************************************************************************************/
+bool isCharging() {
+    // With GAUGE_BQ27220 set: return hal_gauge_is_charging();
+    // With PMIC_BQ25896 set:  return hal_pmic_is_charging();
+    return false;
+}
+
 /*********************************************************************
 ** Function: setBrightness
 ** location: settings.cpp
@@ -173,6 +185,18 @@ END:
         while ((launcherMillis() - tmp) < 200 && false /*Conditions fot all inputs*/);
     }
 }
+
+/*********************************************************************
+** Function: usbHostPower
+** location: usb_drive.cpp
+** Switches the 5V of the USB port on/off around the use of a USB drive. Only with
+** ENABLE_OTG_READER=1, and only if the board has to switch it (the weak default does nothing).
+**********************************************************************/
+// #include "usb_drive.h"
+// void usbHostPower(bool on) {
+//     digitalWrite(USB_5V_EN, on); // or the PMIC / IO expander, see boards/m5stack-corep4x
+//     launcherDelayMs(100);        // lets the 5V settle
+// }
 
 /*********************************************************************
 ** Function: powerOff

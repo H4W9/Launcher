@@ -1,4 +1,5 @@
 #include "cardkb2.h"
+#include "hal/inputs/touch_gesture.h"
 #include "idf/idf_wifi.h"
 #include "idf/launcher_platform.h"
 #include "powerSave.h"
@@ -6,6 +7,7 @@
 #include <M5UnitUnified.h>
 #include <M5UnitUnifiedKEYBOARD.h>
 #include <Wire.h>
+#include <esp_rom_sys.h>
 #include <interface.h>
 
 /***************************************************************************************
@@ -186,6 +188,11 @@ void _setup_gpio() {
 
     M5.begin();
     M5.Power.setExtOutput(true);
+    launcherGpioOutput(SDIO2_RST);
+    launcherGpioWrite(SDIO2_RST, 1);
+    launcherDelayMs(100);
+    launcherGpioWrite(SDIO2_RST, 0);
+    launcherDelayMs(100);
     launcherWifiInitHostedSdioGuarded(
         SDIO2_CLK, SDIO2_CMD, SDIO2_D0, SDIO2_D1, SDIO2_D2, SDIO2_D3, SDIO2_RST
     );
@@ -203,6 +210,8 @@ int getBattery() {
     return (percent < 0) ? 0 : (percent >= 100) ? 100 : percent;
 }
 
+bool isCharging() { return M5.Power.isCharging() == m5::Power_Class::is_charging; }
+
 void _setBrightness(uint8_t brightval) { M5.Display.setBrightness(brightval); }
 
 void InputHandler(void) {
@@ -214,28 +223,32 @@ void InputHandler(void) {
     }
     tab5KbPoll();
 
-    static long tm = launcherMillis();
-    if (launcherMillis() - tm > 200 || LongPress) {
-        M5.update();
-        auto t = M5.Touch.getDetail();
-        if (t.isPressed() || t.isHolding()) {
-            // launcherConsolePrintf("x1=%d, y1=%d, ", t.x, t.y);
-            tm = launcherMillis();
-            if (!wakeUpScreen()) AnyKeyPress = true;
-            else return;
-            // launcherConsolePrintf("x2=%d, y2=%d, rot=%d\n", t.x, t.y, rotation);
-
-            // Touch point global variable
-            touchPoint.x = t.x;
-            touchPoint.y = t.y;
-            touchPoint.pressed = true;
-            touchHeatMap(touchPoint);
-        } else touchPoint.pressed = false;
-    }
+    M5.update();
+    const auto &t = M5.Touch.getDetail();
+    hal_touch_tap_or_drag(t.isPressed(), t.x, t.y);
 }
 
 void powerOff() { M5.Power.powerOff(); }
 
+#ifndef BOOT_LOGIC_ON_NVS
+/*********************************************************************
+** Function: reboot
+** location: mykeyboard.cpp
+** Reboots leaving the board as close to a cold boot as possible.
+** ESP.restart() only resets the CPUs on the P4: the DSI keeps running without
+** its DMA (solid blue screen) and the GPIO setup leaks into the next firmware.
+**********************************************************************/
+void reboot() {
+    M5.Display.sleep(); // backlight off first, then the panel
+    launcherDelayMs(20);
+    // Back to its power-on defaults, the expander holds LCD_RST and TP_RST low
+    M5.getIOExpander(0).writeRegister8(0x01, 0xFF);
+    launcherDelayMs(100);
+    // Resets the peripherals too. The bootloader sees reason 3 and starts the
+    // selected firmware, as it does with the 12 of ESP.restart().
+    esp_rom_software_reset_system();
+}
+#else // power-cycle reboot, for the SD card on SPI
 /*********************************************************************
 ** Function: reboot
 ** location: mykeyboard.cpp
@@ -351,3 +364,4 @@ void reboot() {
         launcherDelayMs(100);
     }
 }
+#endif

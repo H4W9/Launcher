@@ -69,7 +69,7 @@ LTouchPoint touchPoint;
 keyStroke KeyStroke;
 
 #if defined(HAS_TOUCH) && !defined(HAS_TOUCH_NO_BORDER)
-volatile uint16_t tftHeight = TFT_WIDTH - (_fm * LH + 4);
+volatile uint16_t tftHeight = TFT_WIDTH - TOUCH_FOOTER_HEIGHT;
 #else
 volatile uint16_t tftHeight = TFT_WIDTH;
 #endif
@@ -83,17 +83,66 @@ void launcherInputUnlock();
 
 void __attribute__((weak)) taskInputHandler(void *parameter) {
     auto timer = launcherMillis();
+#ifdef E_PAPER_DISPLAY
+    unsigned long raisedAt = 0;
+#endif
     while (true) {
         checkPowerSaveTime();
-        if (!AnyKeyPress || launcherMillis() - timer > 75) {
+        // Hold an unread event for up to 220 ms so a tap or key survives a redraw;
+        // poll again as soon as the UI consumes it. Not while LongPress is set: the
+        // hold detectors (loopSD, loopOptions, launcherSelectHeld) seed SelPress and
+        // need the live state every cycle to see the release in time.
+        const bool pending =
+            !LongPress && (touchPoint.pressed || NextPress || PrevPress || SelPress || EscPress);
+        if (!pending || launcherMillis() - timer > 220) {
             // Held across the whole update so _getKeyPress() can never observe (or copy) a
             // half-written KeyStroke. It replaces the old vTaskSuspend() scheme, which could
             // freeze this task inside the allocator and deadlock loopTask - see mykeyboard.h.
             launcherInputLock();
+#ifdef E_PAPER_DISPLAY
+            // Keep button flags the UI has not consumed yet instead of wiping them every
+            // cycle, so a tap landing while loopTask is blocked in a panel refresh is still
+            // there when it returns. Judged on the flags themselves, not AnyKeyPress: check()
+            // drops AnyKeyPress on the first flag it consumes, and the rest must survive that.
+            // Not while LongPress is set: display.cpp, mykeyboard.cpp and launcherSelectHeld()
+            // poll the raw flags and need them to drop on release. Touch and keystrokes are
+            // still cleared each cycle, their readers rely on it. Bounded at 1500 ms so an
+            // event nobody reads cannot ghost into a later screen. E-paper only: that is where
+            // a redraw outlasts the 75 ms poll.
+            const bool pending = !LongPress &&
+                                 (NextPress || PrevPress || UpPress || DownPress || SelPress || EscPress) &&
+                                 launcherMillis() - raisedAt < 1500;
+            if (pending) {
+                touchPoint.Clear();
+                KeyStroke.Clear();
+            } else {
+                resetGlobals();
+            }
+            const bool hadNext = NextPress, hadPrev = PrevPress, hadUp = UpPress, hadDown = DownPress,
+                       hadSel = SelPress, hadEsc = EscPress;
+#else
             resetGlobals();
+#endif
             InputHandler();
 #ifdef USE_CARDKB2
             cardkb2_poll();
+#endif
+#ifdef E_PAPER_DISPLAY
+            if (pending) {
+                // Only one unread event at a time. The flags carry no order, so a second press
+                // stacked on an unread one would be applied in whatever order the UI polls them
+                // (move-then-confirm when the user did confirm-then-move). Drop what this poll
+                // newly raised, as every poll did before retention; a flag the handler cleared
+                // stays cleared so a press check() consumed meanwhile is never put back.
+                if (!hadNext) NextPress = false;
+                if (!hadPrev) PrevPress = false;
+                if (!hadUp) UpPress = false;
+                if (!hadDown) DownPress = false;
+                if (!hadSel) SelPress = false;
+                if (!hadEsc) EscPress = false;
+            } else if (NextPress || PrevPress || UpPress || DownPress || SelPress || EscPress) {
+                raisedAt = launcherMillis();
+            }
 #endif
             launcherInputUnlock();
             timer = launcherMillis();
@@ -112,7 +161,7 @@ int bright = 100;
 bool dimmer = false;
 int prog_handler; // 0 - Flash, 1 - SPIFFS
 int currentIndex;
-int rotation = ROTATION;
+int rotation = ROTATION + ROT_OFFSET;
 bool sdcardMounted;
 bool onlyBins;
 bool bootToApp = true;
@@ -121,6 +170,7 @@ bool DDLB = false;
 int LauncherOnKey = -1;
 bool LauncherKeyLvl = false;
 bool noDotFiles;
+bool ShrinkToFit = true; // long list labels drop to the small font (and scroll in it)
 bool autoBackup = true;
 bool returnToMenu;
 bool update;
@@ -193,21 +243,24 @@ void setup() {
     RAM_LOG("after-nvs-partition-defaults");
 
 #if BOOT_LOGIC_ON_NVS
-    lnvs::Handle nvsHandle("launcher", true);
     bool init = false;
-    if (!lnvs::getBool(nvsHandle.raw(), "init", init)) {
-        lnvs::setBool(nvsHandle.raw(), "init", false);
-        nvsHandle.commit();
-        init = false;
+    {
+        lnvs::Handle nvsHandle("launcher", true);
+        if (!lnvs::getBool(nvsHandle.raw(), "init", init)) {
+            lnvs::setBool(nvsHandle.raw(), "init", false);
+            nvsHandle.commit();
+            init = false;
+        }
+        if (init) { // restart com eeprom em 1
+            lnvs::setBool(nvsHandle.raw(), "init", false);
+            nvsHandle.commit();
+        } else {
+            lnvs::setBool(nvsHandle.raw(), "init", true);
+            nvsHandle.commit();
+        }
     }
-    if (init) { // restart com eeprom em 1
-        lnvs::setBool(nvsHandle.raw(), "init", false);
-        nvsHandle.commit();
-        ESP.restart();
-    } else {
-        lnvs::setBool(nvsHandle.raw(), "init", true);
-        nvsHandle.commit();
-    }
+    if (init) ESP.restart();
+
 #endif
 
 // Setup GPIOs and stuff
@@ -247,37 +300,40 @@ void setup() {
 
     if (rotation & 0b1) {
 #if defined(HAS_TOUCH) && !defined(HAS_TOUCH_NO_BORDER)
-        tftHeight = displayConfig.width - (_fm * LH + 4);
+        tftHeight = displayConfig.width - TOUCH_FOOTER_HEIGHT;
 #else
         tftHeight = displayConfig.width;
 #endif
         tftWidth = displayConfig.height;
     } else {
 #if defined(HAS_TOUCH) && !defined(HAS_TOUCH_NO_BORDER)
-        tftHeight = displayConfig.height - (_fm * LH + 4);
+        tftHeight = displayConfig.height - TOUCH_FOOTER_HEIGHT;
 #else
         tftHeight = displayConfig.height;
 #endif
         tftWidth = displayConfig.width;
     }
     tft->fillScreen(BGCOLOR);
-    setBrightness(bright, false);
     initDisplay(true);
     RAM_LOG("after-first-display");
+
+    // Init post setup GPIO before SD Card initializes
+    _post_setup_gpio();
+
+    // Set Brightness to the value stored in NVS, or default if not set
+    _setBrightness(bright);
 
     // Performs the verification when Launcher is installed through OTA
     partitionCrawler();
     RAM_LOG("after-partitionCrawler");
 
-    // Init post setup GPIO before SD Card initializes
-    _post_setup_gpio();
-
 #if defined(HAS_RESISTIVE_TOUCH)
     if (!loadTouchCalibration()) calibrateTouch();
 #endif
-    // Gets the config.conf from SD Card and fill out the settings JSON
-    getConfigs();
-    RAM_LOG("after-getConfigs");
+    // The SD Card is not touched before the user enters the Launcher: the boot screen
+    // runs on the NVS copy loaded by getFromNVS(). Once initialized (SPI or SDMMC 1-bit),
+    // some cards can't be switched to another mode by the booted app without a power
+    // cycle. config.conf is loaded at the "Launcher:" label below.
 
     launcherInputLockInit();
     xTaskCreate(
@@ -306,12 +362,11 @@ void setup() {
 #endif
 
 #if defined(USE_CARDKB2) && defined(CARDKB2_SDA) && defined(CARDKB2_SCL)
-    if (sdcardMounted) launcherDelayMs(300);
-    else launcherDelayMs(100);
+    launcherDelayMs(100);
     cardkb2_setup(CARDKB2_SDA, CARDKB2_SCL);
 #endif
 
-    // Init any device specific hardware after TFT+SD+CardKb
+    // Init any device specific hardware after TFT+CardKb (SD is mounted later)
     _late_setup_gpio();
 
     // Start Bootscreen timer
@@ -324,6 +379,11 @@ void setup() {
 
         if (launcherMillis() > (i + j * 500)) { // Serial message each ~500ms
             launcherConsolePrintln("Press the button to enter the Launcher!");
+#if defined(HEADLESS)
+#if LED > 0
+            launcherGpioWrite(LED, j & 1 ? HIGH : LOW); // keeps on until exit
+#endif
+#endif
             j++;
         }
 #if defined(HAS_TOUCH)
@@ -387,6 +447,9 @@ void setup() {
                 goto Launcher;
             }
 #endif
+            // The boot screen reads the keys' live level (LongPress). In the app picker below, a
+            // set LongPress means Prev is being held, so the list would move or leave on its own.
+            LongPress = false;
             launcherBootInstalledAppOrShowMenu();
             goto Launcher;
         }
@@ -404,6 +467,11 @@ void setup() {
 Launcher:
     RAM_LOG("launcher-label");
     LongPress = false;
+#ifndef HEADLESS // headless loop() calls getConfigs() itself
+    // First SD Card access: gets the config.conf and fills out the settings JSON
+    getConfigs();
+    RAM_LOG("after-getConfigs");
+#endif
     tft->fillScreen(BGCOLOR);
     launcherConsoleFlush();
 #if LED > 0 && defined(HEADLESS)
@@ -430,22 +498,26 @@ void loop() {
     bool first_loop = true;
     getBrightness();
     launcherConsolePrintln("Type 'help' for Serial commands.");
-    if (!sdcardMounted) index = 1; // if SD card is not present, paint SD square grey and auto select OTA
+#ifndef DISABLE_SDCARD_ICON
+    if (!sdcardMounted) index = 1; // select OTA if the SD tile is unavailable
+#endif
 
     const bool tiny = (panelHeight() < 135) || (panelWidth() < 135);
     std::vector<MenuOptions> menuItems = {
+#if !defined(DISABLE_SDCARD_ICON)
         {"SD",
-         tiny ? "Launch from SDCard" : "Launch from or mng SDCard",
-         [=]() { loopSD(false); },
-         sdcardMounted},
+                                         tiny ? "Launch from SDCard" : "Launch from or mng SDCard",
+                                         [=]() { loopSD(false); },
+                                         sdcardMounted},
+#endif
 #ifndef DISABLE_OTA
         {"OTA", "Online Installer", [=]() { ota_function(); }},
 #endif
         {"WUI", tiny ? "Start WebUI" : "Start Web User Interface", [=]() { loopOptionsWebUi(); }},
 #if defined(SOC_USB_OTG_SUPPORTED) && !defined(DISABLE_MASS_STORAGE)
         {"USB",
-         tiny ? "SD->USB" : "SD->USB Interface",
-         [=]() {
+                                         tiny ? "SD->USB" : "SD->USB Interface",
+                                         [=]() {
              if (setupSdCard()) {
                  MassStorage();
                  tft->drawPixel(0, 0, 0);
@@ -454,6 +526,9 @@ void loop() {
                  displayError("Insert SD Card");
              }
          }, sdcardMounted},
+#endif
+#if defined(ENABLE_OTG_READER)
+        {"OTG", tiny ? "USB drive" : "Launch from USB drive", [=]() { loopUsbDrive(); }},
 #endif
         {tiny ? "PM" : "PMan", "Partition Manager.", [=]() { partList(); }},
         {"CFG", tiny ? "Change Settings." : "Change Launcher Settings.", [=]() { settings_menu(); }}
@@ -502,17 +577,31 @@ void loop() {
                 saveConfigs();
                 first_loop = 1;
             }
-            drawMainMenu(menuItems, index, first_loop);
+            drawMainMenu(menuItems, index, first_loop); // flushes the frame itself
             redraw = false;
             LongPress = false;
             returnToMenu = false;
-            tft->display(false);
             if (first_loop) {
                 first_loop = false;
                 launcherDelayMs(350);
                 resetGlobals(); // avoid leaking command after menu is shown
             }
         }
+#ifndef E_PAPER_DISPLAY
+#define REFRESH_TIME_CHARGE 3000 // 3 seconds
+#else
+#define REFRESH_TIME_CHARGE 300000 // 5 minutes
+#endif
+        // Plugging/unplugging the charger raises no input event, so poll the header icons.
+        static unsigned long statusTmr = 0;
+        if (launcherMillis() - statusTmr > REFRESH_TIME_CHARGE) {
+            statusTmr = launcherMillis();
+            if (drawStatusIcons(false)) tft->display(false);
+        }
+
+        // Back has no action on the main menu. Consume it so an unread Escape
+        // cannot keep the input task from accepting navigation or Select.
+        check(EscPress);
         if (touchPoint.pressed) {
             int i = 0;
             for (auto item : menuItems) {
@@ -536,6 +625,10 @@ void loop() {
                 }
                 i++;
             }
+#if defined(LAUNCHER_ROUND_DISPLAY)
+            // The middle of the dial runs the selection.
+            if (roundMainMenuCenterHit(touchPoint.x, touchPoint.y)) SelPress = true;
+#endif
             touchPoint.Clear();
         }
         if (check(PrevPress)) {

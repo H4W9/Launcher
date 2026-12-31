@@ -1,4 +1,5 @@
 #include "sd_functions.h"
+#include "app_registry.h"
 #include "backup_manager.h"
 #include "display.h"
 #include "esp_log.h"
@@ -11,6 +12,7 @@
 #include "partition_table_model.h"
 #include "ram_profile.h"
 #include "settings.h"
+#include "usb_drive.h"
 #include "utils.h"
 #include <algorithm>
 #include <esp_app_format.h>
@@ -18,9 +20,25 @@
 #include <esp_partition.h>
 #include <globals.h>
 #include <memory>
+#ifdef SDCARD_SPI_HOST
+// Boards whose display driver claims the default SPI host (HSPI) pick another one here.
+SPIClass sdcardSPI(SDCARD_SPI_HOST);
+#else
 SPIClass sdcardSPI;
+#endif
 String fileToCopy;
 String fileToUse;
+
+// Drive the file browser and the installer work on. Backups and settings stay on the SD card.
+#if defined(ENABLE_OTG_READER)
+static fs::FS *browseDrive = &SDM;
+static fs::FS *copyDrive = &SDM; // where fileToCopy is
+#define DRIVE (*browseDrive)
+static bool setupDrive() { return browseDrive == &usbDrive || setupSdCard(); }
+#else
+#define DRIVE SDM
+#define setupDrive setupSdCard
+#endif
 
 static inline void pauseSdInstallInput() {
     if (xHandle != nullptr) vTaskSuspend(xHandle);
@@ -31,6 +49,12 @@ static inline void resumeSdInstallInput() {
 }
 
 bool setupSdCard() {
+#if defined(DISABLE_SDCARD_ICON)
+    // Device doesn't have SDCArd, so it may make things faster!
+    sdcardMounted = false;
+    return false;
+#endif
+
 #if !defined(SDM_SD)
     if (sdcardMounted) return true;
     bool OnebitMode = true; // default to one bit mode
@@ -45,8 +69,6 @@ bool setupSdCard() {
 #else
 #endif
     if (!SD_MMC.begin("/sdcard", OnebitMode, false)) // One bit mode, don't auto-format
-#elif (TFT_MOSI == SDCARD_MOSI)
-    if (!SDM.begin(_cs)) // https://github.com/Bodmer/TFT_eSPI/discussions/2420
 #elif defined(HEADLESS)
     if (_sck == 0 && _miso == 0 && _mosi == 0 && _cs == 0) {
         launcherConsolePrintln("SdCard pins not set");
@@ -57,9 +79,12 @@ bool setupSdCard() {
     vTaskDelay(pdTICKS_TO_MS(10));
     if (!SDM.begin(_cs, sdcardSPI))
 #else
-    sdcardSPI.begin(_sck, _miso, _mosi, _cs); // start SPI communications
-    vTaskDelay(pdTICKS_TO_MS(10));
-    if (!SDM.begin(_cs, sdcardSPI))
+    const bool sdOnTftBus = (_mosi == displayConfig.mosi && displayConfig.mosi >= 0);
+    if (!sdOnTftBus) {
+        sdcardSPI.begin(_sck, _miso, _mosi, _cs);
+        vTaskDelay(pdTICKS_TO_MS(10));
+    }
+    if (sdOnTftBus ? !SDM.begin(_cs) : !SDM.begin(_cs, sdcardSPI))
 #endif
     {
         // sdcardSPI.end(); // Closes SPI connections and release pin header.
@@ -78,8 +103,8 @@ bool setupSdCard() {
 ** Description:   delete file or folder
 ***************************************************************************************/
 bool deleteFromSd(const String &path) {
-    File dir = SDM.open(path);
-    if (!dir.isDirectory()) { return SDM.remove(path.c_str()); }
+    File dir = DRIVE.open(path);
+    if (!dir.isDirectory()) { return DRIVE.remove(path.c_str()); }
 
     dir.rewindDirectory();
     bool success = true;
@@ -90,7 +115,7 @@ bool deleteFromSd(const String &path) {
         if (isDir) {
             success &= deleteFromSd(fullPath);
         } else {
-            success &= SDM.remove(fullPath.c_str());
+            success &= DRIVE.remove(fullPath.c_str());
         }
         yield(); // large folders can take long enough to trip the task watchdog
         fullPath = dir.getNextFileName(&isDir);
@@ -98,7 +123,7 @@ bool deleteFromSd(const String &path) {
 
     dir.close();
     // Apaga a própria pasta depois de apagar seu conteúdo
-    success &= SDM.rmdir(path.c_str());
+    success &= DRIVE.rmdir(path.c_str());
     return success;
 }
 
@@ -109,13 +134,13 @@ bool deleteFromSd(const String &path) {
 bool renameFile(const String &path, const String &filename) {
     String newName = keyboard(filename, 76, "Type the new Name:");
     if (newName == "" || newName == String(KEY_ESCAPE) || newName == filename) { return false; }
-    if (!setupSdCard()) {
+    if (!setupDrive()) {
         // Serial.println("Falha ao inicializar o cartão SD");
         return false;
     }
 
     // Rename the file of folder
-    if (SDM.rename(path, path.substring(0, path.lastIndexOf('/')) + "/" + newName)) {
+    if (DRIVE.rename(path, path.substring(0, path.lastIndexOf('/')) + "/" + newName)) {
         // Serial.println("Renamed from " + filename + " to " + newName);
         return true;
     } else {
@@ -129,13 +154,16 @@ bool renameFile(const String &path, const String &filename) {
 ** Description:   copy file address to memory
 ***************************************************************************************/
 bool copyFile(const String &path) {
-    if (!setupSdCard()) {
+    if (!setupDrive()) {
         // Serial.println("Fail to start SDCard");
         return false;
     }
-    File file = SDM.open(path, FILE_READ);
+    File file = DRIVE.open(path, FILE_READ);
     if (!file.isDirectory()) {
         fileToCopy = path;
+#if defined(ENABLE_OTG_READER)
+        copyDrive = browseDrive;
+#endif
         file.close();
         return true;
     } else {
@@ -155,7 +183,20 @@ bool pasteFile(const String &path) {
     uint8_t buffer[bufferSize];
 
     // Abrir o arquivo original
+#if defined(ENABLE_OTG_READER)
+    // From the USB drive to the SD card: the drive was released when its browser closed.
+    struct UsbSession {
+        bool open;
+        ~UsbSession() {
+            if (open) usbDriveEnd();
+        }
+    } usb = {copyDrive == &usbDrive && browseDrive != &usbDrive}; // outlives the files below
+    if (usb.open && !(usb.open = usbDriveBegin())) return false;
+    if (copyDrive == &SDM && !setupSdCard()) return false;
+    File sourceFile = copyDrive->open(fileToCopy, FILE_READ);
+#else
     File sourceFile = SDM.open(fileToCopy, FILE_READ);
+#endif
     if (!sourceFile) {
         // Serial.println("Falha ao abrir o arquivo original para leitura");
         return false;
@@ -163,7 +204,7 @@ bool pasteFile(const String &path) {
 
     // Criar o arquivo de destino
     File destFile =
-        SDM.open(path + "/" + fileToCopy.substring(fileToCopy.lastIndexOf('/') + 1), FILE_WRITE, true);
+        DRIVE.open(path + "/" + fileToCopy.substring(fileToCopy.lastIndexOf('/') + 1), FILE_WRITE, true);
     if (!destFile) {
         // Serial.println("Falha ao criar o arquivo de destino");
         sourceFile.close();
@@ -204,12 +245,12 @@ bool pasteFile(const String &path) {
 bool createFolder(String path) {
     String foldername = keyboard("", 76, "Folder Name: ");
     if (foldername == "" || foldername == String(KEY_ESCAPE)) { return false; }
-    if (!setupSdCard()) {
+    if (!setupDrive()) {
         // Serial.println("Fail to start SDCard");
         return false;
     }
     if (path != "/") path += "/";
-    if (!SDM.mkdir(path + foldername)) {
+    if (!DRIVE.mkdir(path + foldername)) {
         displayError("Couldn't create folder");
         return false;
     }
@@ -242,14 +283,17 @@ bool sortList(const Option &a, const Option &b) {
 void readFs(String &folder, std::vector<Option> &opt) {
     // function using loopOptions
     opt.clear();
-    if (!setupSdCard()) {
+    if (!setupDrive()) {
         // Serial.println("Falha ao iniciar o cartão SD");
         displayError("SD not found or not formatted in FAT32");
         return; // Retornar imediatamente em caso de falha
     }
-    File root = SDM.open(folder);
+    File root = DRIVE.open(folder);
     if (!root || !root.isDirectory()) {
         displayError("Fail open root");
+#if defined(ENABLE_OTG_READER)
+        if (browseDrive == &usbDrive) return;
+#endif
         SDM.end();
         sdcardMounted = false;
         return; // Retornar imediatamente se não for possível abrir o diretório
@@ -438,11 +482,26 @@ RESTART:
         {
             String upperFile = fileToUse;
             upperFile.toUpperCase();
-            if (upperFile.endsWith(".BIN")) {
+            bool bindable = upperFile.endsWith(".BIN");
+#if defined(ENABLE_OTG_READER)
+            bindable = bindable && browseDrive == &SDM; // bindings hold SD paths
+#endif
+            if (bindable) {
                 opt.insert(opt.begin() + 1, {"Bind to key", [=]() { bindFileToKeyMenu(fileToUse); }});
             }
         }
 #endif
+        {
+            String updateLabel = sdFirmwareUpdateTarget(fileToUse);
+            if (!updateLabel.isEmpty()) {
+                // Right after "Install", never first: an accidental OK must not overwrite an app.
+                opt.insert(
+                    opt.begin() + 1, {"Update " + launcherAppDisplayNameForLabel(updateLabel.c_str()), [=]() {
+                                          updateFromSD(fileToUse, updateLabel);
+                                      }}
+                );
+            }
+        }
         if (fileToCopy != "") opt.push_back({"Paste", [=]() { pasteFile(Folder); }});
         opt.push_back({"Delete", [=]() { deleteFromSd(fileToUse); }});
         opt.push_back({"Main Menu", [=]() { returnToMenu = true; }});
@@ -455,6 +514,16 @@ RESTART:
     tft->fillScreen(BGCOLOR);
     return fileToUse;
 }
+
+#if defined(ENABLE_OTG_READER)
+void loopUsbDrive() {
+    if (!usbDriveBegin()) return;
+    browseDrive = &usbDrive;
+    loopSD(false);
+    browseDrive = &SDM;
+    usbDriveEnd();
+}
+#endif
 
 static String installedAppNameFromPath(const String &path) { return launcherInstallAppDisplayName(path); }
 
@@ -632,7 +701,7 @@ static uint32_t effectiveSdAppSize(File &file, uint32_t appOffset, uint32_t fall
 
 static bool installFromSdDynamic(
     File &file, const String &path, uint32_t appSize, uint32_t appOffset,
-    std::vector<LauncherInstallDataPartition> &dataPartitions
+    std::vector<LauncherInstallDataPartition> &dataPartitions, const String &updateLabel
 ) {
     String error;
     LauncherPartitionTable table;
@@ -646,10 +715,20 @@ static bool installFromSdDynamic(
         return false;
     }
 
-    String appLabel = launcherPartitionNextAppLabel(table, installedAppNameFromPath(path));
     LauncherPartitionEntry appEntry;
+    // "Update <app>": the app being replaced may come from another file (other appNum).
+    String oldAppNum = updateLabel.isEmpty() ? "" : launcherAppNumForLabel(updateLabel.c_str());
 
-    if (!launcherSelectInstallLayout(table, appSize, appLabel, dataPartitions, appEntry, error)) {
+    if (updateLabel.isEmpty()
+            ? !launcherSelectInstallLayout(
+                  table,
+                  appSize,
+                  launcherPartitionNextAppLabel(table, installedAppNameFromPath(path)),
+                  dataPartitions,
+                  appEntry,
+                  error
+              )
+            : !launcherSelectUpdateLayout(table, appSize, updateLabel, dataPartitions, appEntry, error)) {
         launcherConsolePrintf("SD install layout failed: %s\n", error.c_str());
         displayError(error.length() ? error : "No install space");
         return false;
@@ -659,9 +738,8 @@ static bool installFromSdDynamic(
         return false;
     }
 
-    String appNum = generateAppNum(path);
     bool shouldRestore = false;
-    BackupInstallInfo prevInstall = loadInstalledFromConfig(appNum);
+    BackupInstallInfo prevInstall = launcherInstallPreviousBackup(path, oldAppNum);
     if (!prevInstall.appNum.isEmpty()) {
         std::vector<String> restorable;
         for (const auto &bp : prevInstall.partitions) {
@@ -686,6 +764,10 @@ static bool installFromSdDynamic(
     pauseSdInstallInput();
     bool success = false;
     prog_handler = 0;
+    if (!updateLabel.isEmpty() && !launcherApplyUpdateLayoutMoves(table, appEntry, error)) {
+        displayError(error.length() ? error : "Move failed");
+        goto DONE;
+    }
     if (!flashRawFromSd(file, appOffset, appSize, appEntry, true)) {
         displayError(String("APP: ") + launcherUpdateLastErrorName());
         goto DONE;
@@ -759,25 +841,7 @@ static bool installFromSdDynamic(
             table, appEntry, path, installedAppNameFromPath(path), fatLabels, registeredSpiffsLabel
         );
         saveIntoNVS();
-
-        BackupInstallInfo bkInfo;
-        bkInfo.appNum = appNum;
-        bkInfo.sdFilepath = path;
-        bkInfo.appName = installedAppNameFromPath(path);
-        for (const auto &dp : dataPartitions) {
-            if (!dp.hasEntry) continue;
-            BackupPartitionInfo part;
-            part.label = dp.label;
-            part.type = dp.subtype == 0x81 ? "FAT" : dp.subtype == 0x83 ? "LittleFS" : "SPIFFS";
-            for (const auto &bp : prevInstall.partitions) {
-                if (bp.label == part.label && !bp.lastBackupPath.isEmpty()) {
-                    part.lastBackupPath = bp.lastBackupPath;
-                    break;
-                }
-            }
-            bkInfo.partitions.push_back(part);
-        }
-        saveInstalledToConfig(bkInfo);
+        launcherRegisterInstalledBackup(path, installedAppNameFromPath(path), oldAppNum, dataPartitions);
     }
 
     success = true;
@@ -787,35 +851,34 @@ DONE:
     return success;
 }
 
-/***************************************************************************************
-** Function name: updateFromSD
-** Description:   this function analyse the .bin and calls installFromSdDynamic
-***************************************************************************************/
-void updateFromSD(const String &path) {
+// Reads the .bin layout (app size/offset and the data partitions it carries) without
+// touching flash or prompting, so the file browser can size an "Update" before installing.
+static bool readSdInstallImage(
+    File &file, uint32_t &app_size, uint32_t &app_offset,
+    std::vector<LauncherInstallDataPartition> &dataPartitions
+) {
     uint8_t partitionEntry[LAUNCHER_PARTITION_ENTRY_SIZE];
-    uint32_t app_size = 0;
-    uint32_t app_offset = 0;
-    std::vector<LauncherInstallDataPartition> dataPartitions;
+    if (file.size() <= LAUNCHER_PARTITION_TABLE_OFFSET) return false;
 
-    File file = SDM.open(path);
+    // Firmwares with a larger bootloader move the table past 0x8000
+    // (CONFIG_PARTITION_TABLE_OFFSET), so check every sector up to 0x10000.
+    constexpr uint32_t lastTableOffset = 0x10000;
+    uint32_t tableOffset = LAUNCHER_PARTITION_TABLE_OFFSET;
+    for (; tableOffset <= lastTableOffset; tableOffset += LAUNCHER_FLASH_SECTOR_SIZE) {
+        if (readSdBytes(file, tableOffset, partitionEntry, 16) && partitionEntry[0] == 0xAA &&
+            partitionEntry[1] == 0x50 && partitionEntry[2] == 0x01)
+            break;
+    }
 
-    if (!file) goto Exit;
-    if (!file.seek(0x8000)) goto Exit;
-    file.read(partitionEntry, 16);
-
-    if (partitionEntry[0] != 0xAA || partitionEntry[1] != 0x50 || partitionEntry[2] != 0x01) {
+    if (tableOffset > lastTableOffset) {
         app_size = effectiveSdAppSize(file, 0, file.size());
-        if (!installFromSdDynamic(file, path, app_size, 0, dataPartitions)) { goto Exit; }
-        file.close();
-        tft->fillScreen(BGCOLOR);
-
-        return (void)releaseHeapObjectsAndReboot();
-    } else {
-        if (!file.seek(0x8000)) goto Exit;
+        return true;
+    }
+    {
         for (int i = 0; i < LAUNCHER_PARTITION_TABLE_SIZE; i += LAUNCHER_PARTITION_ENTRY_SIZE) {
-            if (!file.seek(0x8000 + i)) goto Exit;
+            if (!file.seek(tableOffset + i)) return false;
             if (file.read(partitionEntry, LAUNCHER_PARTITION_ENTRY_SIZE) != LAUNCHER_PARTITION_ENTRY_SIZE)
-                goto Exit;
+                return false;
             if (partitionEntry[0] == 0xEB && partitionEntry[1] == 0xEB) break;
             if (partitionEntry[0] == 0xFF && partitionEntry[1] == 0xFF) break;
 
@@ -909,7 +972,40 @@ void updateFromSD(const String &path) {
                 );
             }
         }
+    }
+    return true;
+}
 
+String sdFirmwareUpdateTarget(const String &path) {
+    String lowerPath = path;
+    lowerPath.toLowerCase();
+    if (!lowerPath.endsWith(".bin")) return "";
+    // Cheap registry check first, so most files never get their image parsed.
+    String label = launcherFindAppLabelForSource(path);
+    if (label.isEmpty()) return "";
+    uint32_t app_size = 0;
+    uint32_t app_offset = 0;
+    std::vector<LauncherInstallDataPartition> dataPartitions;
+    File file = DRIVE.open(path);
+    bool parsed = file && readSdInstallImage(file, app_size, app_offset, dataPartitions) && app_size > 0;
+    if (file) file.close();
+    return parsed ? launcherInstallUpdateTarget(label, app_size, dataPartitions) : "";
+}
+
+/***************************************************************************************
+** Function name: updateFromSD
+** Description:   this function analyse the .bin and calls installFromSdDynamic
+***************************************************************************************/
+void updateFromSD(const String &path, const String &updateLabel) {
+    uint32_t app_size = 0;
+    uint32_t app_offset = 0;
+    std::vector<LauncherInstallDataPartition> dataPartitions;
+
+    File file = DRIVE.open(path);
+
+    if (!file) goto Exit;
+    if (!readSdInstallImage(file, app_size, app_offset, dataPartitions)) goto Exit;
+    {
         prog_handler = 0; // Install flash update
         {
             auto spiffsIt = std::find_if(
@@ -941,7 +1037,10 @@ void updateFromSD(const String &path) {
         log_i("Appsize: %d", app_size);
         log_i("Data partitions: %d", dataPartitions.size());
 
-        if (!installFromSdDynamic(file, path, app_size, app_offset, dataPartitions)) { goto Exit; }
+        if (!installFromSdDynamic(file, path, app_size, app_offset, dataPartitions, updateLabel)) {
+            goto Exit;
+        }
+        file.close();
         displayMsg("Complete");
 
         return (void)releaseHeapObjectsAndReboot();

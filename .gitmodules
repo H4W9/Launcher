@@ -3,7 +3,8 @@
 	url = https://github.com/bblanchon/ArduinoJson.git
 [submodule "Arduino_GFX"]
 	path = lib/Arduino_GFX
-	url = https://github.com/moononournation/Arduino_GFX.git
+	url = https://github.com/bmorcelli/Arduino_GFX.git
+	branch = korvo-1
 [submodule "SensorLib"]
 	path = lib/SensorLib
 	url = https://github.com/lewisxhe/SensorLib.git
@@ -16,3 +17,6 @@
 [submodule "platformio-espressif32-sunton"]
 	path = boards/CYD-2432S028/source/platformio-espressif32-sunton
 	url = https://github.com/rzeldent/platformio-espressif32-sunton
+[submodule "lib/ESP32_Button"]
+	path = lib/ESP32_Button
+	url = https://github.com/bmorcelli/ESP32_Button

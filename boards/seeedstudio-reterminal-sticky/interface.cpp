@@ -180,6 +180,11 @@ void _setup_gpio() {
     gpio_hold_dis((gpio_num_t)SD_PWR_EN);
     gpio_hold_dis((gpio_num_t)EPD_EN);
     gpio_hold_dis((gpio_num_t)BAT_CHG_EN);
+    // CrossPoint (FreeInk SDK, PowerManager::powerDownRailsForSleep) also holds
+    // the panel RESET LOW through deep sleep, so the gated EPD rail cannot
+    // back-power the controller. Left held, the panel stays in reset and every
+    // GxEPD2 call ends in "Busy Timeout!".
+    gpio_hold_dis((gpio_num_t)TFT_RST);
     gpio_deep_sleep_hold_dis();
 
     // Powered up here, well ahead of the first setupSdCard() call later in
@@ -261,6 +266,19 @@ int getBattery() {
     return cached;
 }
 
+bool isCharging() {
+    // BatteryStatus() (0x0A) bit 0 is DSG, set while the gauge sees the cell discharging.
+    static bool cached = false;
+    Wire1.beginTransmission(BQ27220_ADDR);
+    Wire1.write(0x0A);
+    if (Wire1.endTransmission(false) != 0) return cached;
+    if (Wire1.requestFrom(BQ27220_ADDR, 2) < 2) return cached;
+    const uint8_t lo = Wire1.read();
+    Wire1.read();
+    cached = !(lo & 0x01);
+    return cached;
+}
+
 void _setBrightness(uint8_t brightval) {
     // No backlight and no frontlight on this panel.
     (void)brightval;
@@ -277,8 +295,8 @@ void InputHandler(void) {
         touchReady = bringUpTouch();
         ready_tm = launcherMillis();
     }
-
-    if (!touchReady || launcherMillis() - pool_tm < 100) return;
+    if (!touchReady) return;
+    if (launcherMillis() - pool_tm < 100 && !LongPress) return;
     pool_tm = launcherMillis();
 
     int16_t tx = 0, ty = 0;
@@ -309,10 +327,12 @@ void powerOff() {
     launcherDelayMs(100);
 
     tft->fillScreen(BGCOLOR);
-    tft->setTextSize(1);
+    initDisplay(true);
+    tft->setTextSize(FG);
     tft->setTextColor(FGCOLOR);
-    tft->drawCentreString("Powered OFF", tftWidth / 2, tftHeight / 2, 1);
+    tft->drawCentreString("Powered OFF", tftWidth / 2, tftHeight - 100, 1);
     tft->display();
+    launcherDelayMs(1000);
 
     gpio_hold_dis((gpio_num_t)POWER_HOLD);
     launcherGpioWrite(POWER_HOLD, LOW);

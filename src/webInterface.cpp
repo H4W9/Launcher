@@ -5,9 +5,9 @@
 #include "display.h"
 #include "esp_ota_ops.h"
 #include "esp_task_wdt.h"
+#include "idf/idf_network.h"
 #include "idf/idf_update.h"
 #include "idf/idf_web_server.h"
-#include "idf/idf_wifi.h"
 #include "idf/launcher_platform.h"
 #include "install_shared.h"
 #include "littlefs_patch.h"
@@ -509,6 +509,9 @@ void webUIMyNet() { startWebUi("", 0, false); }
 **  Display options to launch the WebUI
 **********************************************************************/
 void loopOptionsWebUi() {
+#if defined(M5STACK_COREP4X)
+    p4xWebUi();
+#else
     if (!hostedWifiAvailable) {
         displayError("ESP-Hosted unavailable: no WiFi", true);
         return;
@@ -520,6 +523,7 @@ void loopOptionsWebUi() {
     };
 
     loopOptions(options);
+#endif
 }
 
 String humanReadableSize(uint64_t bytes) {
@@ -1489,6 +1493,16 @@ esp_err_t nvsHandler(httpd_req_t *req) {
         String json;
         serializeJson(doc, json);
         sendText(req, "application/json", json);
+    } else if (req->method == HTTP_DELETE) {
+        String ns = queryValue(req, "ns");
+        if (ns.isEmpty() || (ns == "launcher")) {
+            sendText(req, 400, "text/plain", "Bad namespace");
+            return ESP_OK;
+        }
+        lnvs::eraseNamespace(ns.c_str());
+        getFromNVS();
+        getWifiFromNVS();
+        sendText(req, "text/plain", "OK");
     } else {
         String body;
         if (!receiveBody(req, body)) {
@@ -1646,6 +1660,7 @@ String buildPartitionsJson(const LauncherPartitionTable &table, bool dirty) {
     JsonDocument doc;
     doc["flashSize"] = table.flashSize;
     doc["dirty"] = dirty;
+    doc["sdBackups"] = sdcardMounted; // PMan Backup/Restore write to the SD card
     const esp_partition_t *running = esp_ota_get_running_partition();
     std::vector<LauncherAppMetadata> apps = launcherLoadAppRegistry();
 
@@ -1879,22 +1894,27 @@ bool webPartitionDiscard(String &error) {
     return true;
 }
 
-// Headless equivalent of dumpPartition() for data partitions that aren't linked to any
-// installed app (no appNum to file the backup under in backupData.json).
-String webBackupPartitionRaw(const LauncherPartitionEntry &entry) {
+// Headless equivalent of dumpPartition() for partitions that aren't linked to an
+// installed app (no appNum to file the backup under in backupData.json), including
+// standalone APP partition backups.
+String webBackupPartitionRaw(const LauncherPartitionEntry &entry, bool overwrite) {
     if (!setupSdCard()) return "";
     if (!SDM.exists("/bkp")) SDM.mkdir("/bkp");
 
+    const esp_partition_type_t partitionType =
+        entry.type == 0x00 ? ESP_PARTITION_TYPE_APP : ESP_PARTITION_TYPE_DATA;
     const esp_partition_t *partition =
-        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, entry.label);
+        esp_partition_find_first(partitionType, ESP_PARTITION_SUBTYPE_ANY, entry.label);
     if (!partition) return "";
 
     String base = String("/bkp/") + entry.label;
     String output = base + ".bin";
-    int suffix = 0;
-    while (SDM.exists(output)) {
-        suffix++;
-        output = base + String(suffix) + ".bin";
+    if (entry.type != 0x00 || !overwrite) {
+        int suffix = 0;
+        while (SDM.exists(output)) {
+            suffix++;
+            output = base + String(suffix) + ".bin";
+        }
     }
 
     File outFile = SDM.open(output, FILE_WRITE, true);
@@ -1941,7 +1961,7 @@ bool webPartitionBackup(WebParamMap &params, String &error, String &outPath) {
             error = "Partition not found";
             return false;
         }
-        outPath = webBackupPartitionRaw(*entry);
+        outPath = webBackupPartitionRaw(*entry, params.get("overwrite") == "1");
     }
     if (outPath.isEmpty()) {
         error = "Backup failed";
@@ -2123,7 +2143,12 @@ void registerHandler(const char *uri, httpd_method_t method, esp_err_t (*handler
     route.method = method;
     route.handler = handler;
     route.user_ctx = nullptr;
-    httpd_register_uri_handler(server, &route);
+    esp_err_t err = httpd_register_uri_handler(server, &route);
+    if (err != ESP_OK) {
+        launcherConsolePrintf(
+            "ERR: Failed to register %s (method %d): %s", uri, method, esp_err_to_name(err)
+        );
+    }
 }
 
 void configureWebServer() {
@@ -2153,6 +2178,7 @@ void configureWebServer() {
     registerHandler("/editfile", HTTP_POST, editfileHandler);
     registerHandler("/nvs", HTTP_GET, nvsHandler);
     registerHandler("/nvs", HTTP_POST, nvsHandler);
+    registerHandler("/nvs", HTTP_DELETE, nvsHandler);
     registerHandler("/blebonds", HTTP_POST, bleBondsHandler);
     registerHandler("/partitions", HTTP_GET, partitionsHandler);
     registerHandler("/partitions", HTTP_POST, partitionsHandler);
@@ -2174,34 +2200,41 @@ String readLineFromFile(File myFile) {
     return line;
 }
 
+#if defined(M5STACK_COREP4X)
+static String webUiAddresses(bool mode_ap) {
+    String txt;
+    const auto lan = p4xEthernetIp();
+    if (!lan.empty()) txt = "LAN " + String(lan.c_str());
+    if (mode_ap || launcherWifiIsConnected()) {
+        if (txt.length()) txt += "\n";
+        txt += mode_ap ? "AP " : "WiFi ";
+        txt += (mode_ap ? launcherWifiApIp() : launcherWifiLocalIp()).c_str();
+    }
+    if (txt.isEmpty()) txt = "Waiting for network";
+    return txt;
+}
+#endif
+
 void startWebUiLoopCommon(bool mode_ap) {
     String txt;
+#if defined(M5STACK_COREP4X)
+    txt = webUiAddresses(mode_ap);
+    uint32_t lastRefresh = launcherMillis();
+#else
     if (!mode_ap) txt = launcherWifiLocalIp().c_str();
     else txt = launcherWifiApIp().c_str();
+#endif
 
 #if !defined(HEADLESS) || defined(HEADLESS_WITH_TFT)
-    tft->drawRoundRect(5, 5, tftWidth - 10, tftHeight - 10, 5, ALCOLOR);
-    tft->fillRoundRect(6, 6, tftWidth - 12, tftHeight - 12, 5, BGCOLOR);
-    setTftDisplay(7, 7, ALCOLOR, _fp, BGCOLOR);
-    tft->drawCentreString("-= Launcher WebUI =-", tftWidth / 2, 0, 8);
-    // Short panels pull the URL and the body up.
-    const bool shortPanel = panelHeight() < 200;
-    tft->drawCentreString("http://launcher.local", tftWidth / 2, shortPanel ? 17 : 22, 1);
-    setTftDisplay(7, shortPanel ? 26 : 47, ~BGCOLOR, _fp, BGCOLOR);
-    tft->setTextSize(_fm);
-    tft->print("IP ");
-    tftprintln(txt, 10, 1);
-    tftprintln("Usr: " + String(wui_usr), 10, 1);
-    tftprintln("Pwd: " + String(wui_pwd), 10, 1);
-    setTftDisplay(7, tftHeight - 39, ALCOLOR, _fp);
-    tft->drawCentreString("press Sel to stop", tftWidth / 2, tftHeight - 15, 1);
-    tft->display(false);
+    displayWebUiInfo(txt);
 #endif
 
     launcherConsolePrintln("Access: http://launcher.local");
     launcherConsolePrintf("IP %s\n", txt.c_str());
+#if !defined(M5STACK_COREP4X)
     launcherConsolePrintf("Usr: %s\n", wui_usr.c_str());
     launcherConsolePrintf("Pwd: %s\n", wui_pwd.c_str());
+#endif
 
 #if !defined(HEADLESS)
     while (!check(SelPress)) {
@@ -2209,6 +2242,17 @@ void startWebUiLoopCommon(bool mode_ap) {
     while (1) {
 #endif
         if (shouldReboot) { return (void)releaseHeapObjectsAndReboot(); }
+#if defined(M5STACK_COREP4X)
+        launcherDelayMs(10);
+        if (launcherMillis() - lastRefresh >= 1000) {
+            lastRefresh = launcherMillis();
+            String next = webUiAddresses(mode_ap);
+            if (next != txt) {
+                txt = next;
+                displayWebUiInfo(txt);
+            }
+        }
+#endif
         if (updateFromSd_var) {
             updateFromSD(fileToCopy);
             updateFromSd_var = false;
@@ -2229,7 +2273,7 @@ void stopWebServerAndWifi() {
     launcherMdnsStop();
     vTaskDelay(pdTICKS_TO_MS(100));
 #if CONFIG_ESP_HOSTED_ENABLED
-    launcherWifiStartSta();
+    if (hostedWifiAvailable) launcherWifiStartSta();
 #else
     launcherWifiStop();
 #endif

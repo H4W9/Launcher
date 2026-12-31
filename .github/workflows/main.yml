@@ -36,6 +36,11 @@
         - "**.json"
         - "**.csv"
     workflow_dispatch:
+      inputs:
+        publish_beta:
+          description: "Upload binaries to the beta release and trigger the WebPage deploy"
+          type: boolean
+          default: true
 
   jobs:
     compile_sketch:
@@ -50,25 +55,36 @@
         matrix:
           board:
             - { env: "arduino-nesso-n1"           }
+            - { env: "m5stack-atoms3r"            }
             - { env: "m5stack-cardputer"          }
+            - { env: "m5stack-chain-captain"      }
             - { env: "m5stack-cplus2"             }
             - { env: "m5stack-plus"               }
             - { env: "m5stack-core2"              }
             - { env: "m5stack-core"               }
             - { env: "m5stack-core-4Mb"           }
+            - { env: "m5stack-corep4x"            }
             - { env: "m5stack-cores3"             }
+            - { env: "m5stack-dial"               }
             - { env: "m5stack-dinmeter"           }
             - { env: "m5stack-tab5"               }
             - { env: "m5stack-paper-s3"           }
             - { env: "m5stack-paper"              }
             - { env: "m5stack-paper-color"        }
+            - { env: "m5stack-paper-diy"          }
             - { env: "m5stack-paper-mono"         }
             - { env: "m5stack-sticks3"            }
+            - { env: "m5stack-stopwatch"          }
+            - { env: "m5stack-toughc5"            }
             - { env: "headless-esp32s3-4mb"       }
             - { env: "headless-esp32s3-8mb"       }
             - { env: "headless-esp32s3-16mb"      }
             - { env: "headless-esp32-4mb"         }
             - { env: "headless-esp32-8mb"         }
+            - { env: "headless-xiao-esp32s3-8mb"  }
+            - { env: "headless-xiao-esp32s3-16mb" }
+            - { env: "headless-xiao-esp32c5-8mb"  }
+            - { env: "heltec-lora32-expansion-v2" }
             - { env: "CYD-2432S028"               }
             - { env: "CYD-2-USB"                  }
             - { env: "CYD-2432W328C_2"            }
@@ -86,6 +102,7 @@
             - { env: "NM-CYD-C5"                  }
             - { env: "CYD-3248W535C"              }
             - { env: "CYD-4827S043R"              }
+            - { env: "lcdwiki-es3c35p"            }
             - { env: "lilygo-t-dongle-s3-tft"     }
             - { env: "lilygo-t-dongle-c5-tft"     }
             - { env: "lilygo-t-display-S3-touch"  }
@@ -104,8 +121,15 @@
             - { env: "lilygo-t-watch-s3"          }
             - { env: "lilygo-t-watch-ultra"       }
             - { env: "reaper"                     }
+            - { env: "renphone-accretion"         }
+            - { env: "seeedstudio-esp32s3-touch-147" }
+            - { env: "seeedstudio-meshpager-x2"   }
+            - { env: "seeedstudio-reterminal-d1001" }
+            - { env: "seeedstudio-reterminal-e1001" }
             - { env: "seeedstudio-reterminal-sticky" }
             - { env: "seeedstudio-sensecap"       }
+            - { env: "seeedstudio-watcher-w1a"    }
+            - { env: "seeedstudio-wio-tracker-l2" }
             - { env: "smoochiee-board"            }
             - { env: "Marauder-v4-OG"             }
             - { env: "Marauder-v61"               }
@@ -123,14 +147,27 @@
             - { env: "elecrow-35Bv2_2"            }
             - { env: "elecrow-esp32p4-7in"        }
             - { env: "elecrow-esp32s3-5in"        }
+            - { env: "elecrow-thinknode-m9"       }
+            - { env: "espressif-esp-mosaico-v12"  }
+            - { env: "espressif-korvo"            }
+            - { env: "waveshare-esp32-c3-lcd-147" }
             - { env: "waveshare-esp32-s3-lcd-147" }
             - { env: "waveshare-esp32-c5-lcd-147" }
+            - { env: "waveshare-esp32-c5-touch-lcd-35"}
             - { env: "waveshare-esp32-c6-lcd-147" }
             - { env: "waveshare-esp32-c6-lcd-130" }
+            - { env: "waveshare-esp32-c6-touch-lcd-28" }
+            - { env: "waveshare-esp32-p4-wifi6-touch-lcd-5" }
+            - { env: "waveshare-esp32-s3-epaper-397" }
+            - { env: "waveshare-esp32-s3-touch-amoled-206"}
+            - { env: "waveshare-esp32-s3-touch-amoled-216"}
+            - { env: "waveshare-esp32-s31-touch-lcd-43c" }
             - { env: "ES3C28P"                    }
+            - { env: "ES3C40P"                    }
             - { env: "xteink-x3-x4"               }
             - { env: "xteink-x4pro"               }
             - { env: "xueersi-xiaomiao"           }
+            - { env: "fatalcore"                  }
 
       steps:
           - uses: actions/checkout@v5
@@ -157,10 +194,10 @@
             with:
               path: |
                 .pio/core
-              key: ${{ runner.os }}-platformio-${{ hashFiles('platformio.ini') }}
+              key: ${{ runner.os }}-platformio-v4-${{ hashFiles('platformio.ini') }}
               restore-keys: |
-                ${{ runner.os }}-platformio-${{ hashFiles('platformio.ini') }}
-                ${{ runner.os }}-platformio-
+                ${{ runner.os }}-platformio-v4-${{ hashFiles('platformio.ini') }}
+                ${{ runner.os }}-platformio-v4-
 
           - name: PIO libraries cache
             uses: actions/cache@v5
@@ -234,7 +271,7 @@
                   exit 0
                 fi
 
-                if ! grep -Eiq "(unrecognized status code '5[0-9][0-9]'|RemoteDisconnected|ConnectionError|Connection aborted|Read timed out|ConnectTimeout|Temporary failure in name resolution|Please read https://bit.ly/package-manager-ioerror)" "$log_file"; then
+                if ! grep -Eiq "(unrecognized status code '5[0-9][0-9]'|RemoteDisconnected|ConnectionError|Connection aborted|Read timed out|ConnectTimeout|Temporary failure in name resolution|Please read https://bit.ly/package-manager-ioerror|ModuleNotFoundError.*SCons)" "$log_file"; then
                   echo "Build failed with a non-transient error; not retrying."
                   exit "$status"
                 fi
@@ -257,12 +294,39 @@
                 Launcher-*.bin
               retention-days: 5
               if-no-files-found: error
+    post_compile_measure:
+      name: Post-compile steps
+      runs-on: ubuntu-latest
+      needs: compile_sketch
+      if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.publish_beta) || github.ref_type == 'tag'
+      steps:
+        - uses: actions/checkout@v5
+          with:
+            submodules: false
+
+        - name: Download all artifacts
+          uses: actions/download-artifact@v7
+          with:
+            path: ~/LauncherArtifacts
+
+        - name: Move artifacts to the correct folders
+          run: |
+            set -x
+            pwd
+            mkdir -p artifacts
+            cp -f ~/LauncherArtifacts/*/*.bin artifacts
+            tree
+
+        - name: Analyze artifact partition usage
+          run: |
+            python support_files/size_analisys.py --on-folder artifacts --output size_analisys.txt
+
 
     post_compile_steps:
       name: Post-compile steps
       runs-on: ubuntu-latest
       needs: compile_sketch
-      if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.ref_type == 'tag'
+      if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_beta) || github.ref_type == 'tag'
       steps:
         - uses: actions/checkout@v5
           with:
@@ -401,11 +465,13 @@
         env:
           M5BURNER_USER: ${{ secrets.M5BURNER_USER }}
           M5BURNER_PWD: ${{ secrets.M5BURNER_PWD }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.launcher_version.outputs.version }}
         run: |
-          python support_files/m5burner_post.py \
-            --user "$M5BURNER_USER" \
-            --password "$M5BURNER_PWD" \
-            --tag "${{ steps.launcher_version.outputs.version }}"
+          gh release view "$VERSION" --repo "${{ github.repository }}" --json body -q .body > m5burner_notes.md || true
+          python support_files/m5burner_publish.py \
+            --tag "$VERSION" \
+            --notes-file m5burner_notes.md
 
       - name: Trigger WebPage deploy (workflow_dispatch)
         env:

@@ -155,6 +155,25 @@ static void _detect_panel() {
 }
 
 void _setup_gpio() {
+    // Release any RTC GPIO hold left over from a deep sleep entered by a
+    // launched app (e.g. an e-paper app that calls gpio_hold_en()/
+    // gpio_deep_sleep_hold_en() on these pins to keep rails/chip-selects/
+    // buttons fixed while asleep, then wakes via reset back into the
+    // launcher). gpio_reset_pin()/pinMode() do NOT clear a hold latch by
+    // themselves — an unreleased hold silently discards every write below,
+    // which looks like "display/SD/buttons dead" after returning from such
+    // an app. Same defensive pattern as seeedstudio-reterminal-sticky and
+    // xteink-x4pro. BAT_LATCH is this board's own hold from powerOff(); it
+    // has to be released here too, or the rail never comes back after a
+    // real power-off/power-on cycle.
+    gpio_hold_dis((gpio_num_t)BTN_LADDER_1);
+    gpio_hold_dis((gpio_num_t)BTN_LADDER_2);
+    gpio_hold_dis((gpio_num_t)PWR_BTN);
+    gpio_hold_dis((gpio_num_t)TFT_CS);
+    gpio_hold_dis((gpio_num_t)SDCARD_CS);
+    gpio_hold_dis((gpio_num_t)BAT_LATCH);
+    gpio_deep_sleep_hold_dis();
+
     launcherGpioInput(BTN_LADDER_1);
     launcherGpioInput(BTN_LADDER_2);
     launcherGpioInputPullup(PWR_BTN);
@@ -214,42 +233,113 @@ int getBattery() {
     return (int)(percent + 0.5);
 }
 
+bool isCharging() {
+    if (!isX3) return false; // X4: plain ADC divider, no way to tell
+    // BatteryStatus() (0x0A) bit 0 is DSG, set while the gauge sees the cell discharging.
+    static bool cached = false;
+    Wire.beginTransmission(BQ27220_ADDR);
+    Wire.write(0x0A);
+    if (Wire.endTransmission(false) != 0) return cached;
+    if (Wire.requestFrom(BQ27220_ADDR, 2) < 2) return cached;
+    const uint8_t lo = Wire.read();
+    Wire.read();
+    cached = !(lo & 0x01);
+    return cached;
+}
+
 void _setBrightness(uint8_t brightval) {
     // No backlight and no frontlight on this panel.
     (void)brightval;
 }
 
 void InputHandler(void) {
-    static unsigned long tm = launcherMillis();
-    if (launcherMillis() - tm > 200 || LongPress) {
-    } else return;
-
+    static int lastRawNav = -1;
+    static int lastRawPage = -1;
+    static int lastNavEvent = -1;
+    static int lastPageEvent = -1;
+    static bool lastPower = false;
+    static uint32_t navPressedAt = 0;
+    static uint32_t pagePressedAt = 0;
+    static uint32_t navRepeatAt = 0;
+    static uint32_t pageRepeatAt = 0;
+    static uint32_t powerRepeatAt = 0;
+    // A hold starts repeating only after REPEAT_START_MS: measured taps on the
+    // X3 run up to ~240 ms, so a 200 ms first repeat double-stepped them. Only
+    // the four navigation buttons repeat; a repeated Confirm or Back is retained
+    // by the e-paper input task and lands in whatever screen the first one
+    // opened.
+    constexpr uint32_t REPEAT_START_MS = 400;
+    constexpr uint32_t REPEAT_MS = 200;
     const int nav = buttonFromLadder(analogRead(BTN_LADDER_1), LADDER_1_BOUNDS, NAV_COUNT);
     const int page = buttonFromLadder(analogRead(BTN_LADDER_2), LADDER_2_BOUNDS, PAGE_COUNT);
     const bool power = launcherGpioRead(PWR_BTN) == LOW;
+    const uint32_t now = launcherMillis();
 
-    if (nav < 0 && page < 0 && !power) return;
+    // A ladder reading only counts once two samples in a row agree: releasing
+    // a low button sweeps the node up through the other bands on its way to
+    // idle, and a single glitch sample mid-hold must not end the hold. A
+    // stable idle rearms the ladder; a stable different button is a new press.
+    // Each ladder repeats independently.
+    const bool navStable = nav == lastRawNav;
+    const bool pageStable = page == lastRawPage;
+    if (nav < 0 && navStable) lastNavEvent = -1;
+    if (page < 0 && pageStable) lastPageEvent = -1;
+    const bool navNew = nav >= 0 && navStable && nav != lastNavEvent;
+    const bool navRepeat = nav >= 0 && navStable && nav == lastNavEvent &&
+                           (nav == NAV_LEFT || nav == NAV_RIGHT) && now - navPressedAt >= REPEAT_START_MS &&
+                           now - navRepeatAt >= REPEAT_MS;
+    const bool navEvent = navNew || navRepeat || (nav >= 0 && navStable && LongPress);
+    const bool pageNew = page >= 0 && pageStable && page != lastPageEvent;
+    const bool pageRepeat = page >= 0 && pageStable && page == lastPageEvent &&
+                            now - pagePressedAt >= REPEAT_START_MS && now - pageRepeatAt >= REPEAT_MS;
+    const bool pageEvent = pageNew || pageRepeat || (page >= 0 && pageStable && LongPress);
+    const bool powerEvent = power && (!lastPower || now - powerRepeatAt >= REPEAT_MS || LongPress);
+    lastRawNav = nav;
+    lastRawPage = page;
+    lastPower = power;
+    if (!navEvent && !pageEvent && !powerEvent) return;
 
-    tm = launcherMillis();
+    if (navEvent) {
+        if (navNew) navPressedAt = now;
+        navRepeatAt = now;
+        lastNavEvent = nav;
+    }
+    if (pageEvent) {
+        if (pageNew) pagePressedAt = now;
+        pageRepeatAt = now;
+        lastPageEvent = page;
+    }
+    if (powerEvent) powerRepeatAt = now;
     if (!wakeUpScreen()) AnyKeyPress = true;
     else return;
 
-    switch (nav) {
-        case NAV_BACK: EscPress = true; break;
-        case NAV_CONFIRM: SelPress = true; break;
-        case NAV_LEFT: PrevPress = true; break;
-        case NAV_RIGHT: NextPress = true; break;
-        default: break;
+    if (navEvent) {
+        switch (nav) {
+            case NAV_BACK: EscPress = true; break;
+            case NAV_CONFIRM: SelPress = true; break;
+            case NAV_LEFT: PrevPress = true; break;
+            case NAV_RIGHT: NextPress = true; break;
+            default: break;
+        }
     }
-
-    if (page == PAGE_UP) UpPress = true;
-    else if (page == PAGE_DOWN) DownPress = true;
+    if (pageEvent) {
+        if (page == PAGE_UP) UpPress = true;
+        else if (page == PAGE_DOWN) DownPress = true;
+    }
 }
 
 void powerOff() {
     // Letting go first, or the wake-up source is already asserted when we arm it.
     while (launcherGpioRead(PWR_BTN) == LOW) launcherDelayMs(50);
     launcherDelayMs(100);
+
+    tft->fillScreen(BGCOLOR);
+    initDisplay(true);
+    tft->setTextSize(FG);
+    tft->setTextColor(FGCOLOR);
+    tft->drawCentreString("Powered OFF", tftWidth / 2, tftHeight - 100, 1);
+    tft->display();
+    launcherDelayMs(1000);
 
     // GPIO13 drives the battery latch MOSFET. It has to be driven low *and*
     // held there through sleep, otherwise the rail comes straight back up.
@@ -259,6 +349,6 @@ void powerOff() {
     gpio_deep_sleep_hold_en();
 
     // The C3 has no ext0/ext1 wake sources; GPIO wake-up is the one it offers.
-    esp_deep_sleep_enable_gpio_wakeup(1ULL << PWR_BTN, ESP_GPIO_WAKEUP_GPIO_LOW);
+    esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(1ULL << PWR_BTN, ESP_GPIO_WAKEUP_GPIO_LOW);
     esp_deep_sleep_start();
 }

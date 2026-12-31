@@ -1,7 +1,7 @@
 #include "display.h"
 #include "app_registry.h"
 #include "cardkb2.h"
-#include "idf/idf_wifi.h"
+#include "idf/idf_network.h"
 #include "idf/launcher_platform.h"
 #include "mykeyboard.h"
 #include "onlineLauncher.h"
@@ -24,12 +24,18 @@ tft_display *tft = new tft_display();
 ** Description:   Scroll large texts into screen
 ***************************************************************************************/
 void displayScrollingText(const String &text, Opt_Coord &coord) {
+#if defined(E_PAPER_NO_TEXT_SCROLL)
+    // Each scroll step is a panel refresh on e-paper; labels are already cut to the row.
+    (void)text;
+    (void)coord;
+    return;
+#endif
     int len = text.length();
     static String displayText = "";
     static int i = 0;
     static long _lastmillis = 0;
 #if defined(E_PAPER_DISPLAY)
-    const int deadTime = 1500;
+    const int deadTime = 2000;
 #else
     const int deadTime = 200;
 #endif
@@ -41,18 +47,32 @@ void displayScrollingText(const String &text, Opt_Coord &coord) {
         // Text fits within limit, no scrolling needed
         return;
     } else if (launcherMillis() > _lastmillis + deadTime) {
+        const uint8_t prevSize = tft->getTextSize();
+        if (coord.textSize) tft->setTextSize(coord.textSize); // scroll in the label's own font
         String scrollingPart =
             displayText.substring(i, i + (coord.size - 1)); // Display charLimit characters at a time
         tft->fillRect(
-            coord.x, coord.y, (coord.size - 1) * LW * tft->getTextSize(), LH * tft->getTextSize(), BGCOLOR
+            coord.x,
+            coord.y,
+            (coord.size - 1) * LW * tft->getTextSize(),
+            LH * tft->getTextSize(),
+            coord.bgcolor
         ); // Clear display area
         tft->setCursor(coord.x, coord.y);
         tft->setCursor(coord.x, coord.y);
         tft->print(scrollingPart);
         if (i >= scrollLen - coord.size) i = -1; // Loop back
         _lastmillis = launcherMillis();
+#if defined(E_PAPER_DISPLAY)
+        if (i == -1) {
+            i = 0;
+        } else i = i + 5;
+#else
         i++;
         if (i == 1) _lastmillis = launcherMillis() + 1000;
+#endif
+
+        tft->setTextSize(prevSize);
         tft->display(false);
     }
 }
@@ -69,9 +89,105 @@ void drawCharAt(int32_t x, int32_t y, char c, uint16_t fg, uint16_t bg) {
     tft->setTextColor(oldFg, oldBg);
 }
 
+/***************************************************************************************
+** Function name: drawOutlinedText
+** Description:   Draw outlined text using a transparent sprite
+***************************************************************************************/
+#if defined(USE_EPD_PAINTER) || defined(USE_GXEPD2)
+static void drawOutlinedText(
+    const String &text, int32_t x, int32_t y, uint16_t textColor, uint16_t outlineColor, uint8_t outline
+) {
+    // The DisplayDrivers software sprite these e-paper backends use
+    // (lib/DisplayDrivers/src/backends/swsprite.cpp) has no real font
+    // renderer -- its drawString() is a stub that never plots glyph pixels,
+    // so the sprite-based outline trick below (used on every other backend)
+    // silently draws nothing here. Draw straight onto the real display
+    // instead: nothing reaches the physical panel until the caller's own
+    // tft->display() call, so offset copies here are free of flicker.
+    if (outline == 0) {
+        tft->setTextColor(textColor);
+        tft->drawString(text, x, y, 1);
+        return;
+    }
+
+    const int8_t radius = static_cast<int8_t>(outline);
+    tft->setTextColor(outlineColor);
+    for (int8_t dx = -radius; dx <= radius; ++dx) {
+        for (int8_t dy = -radius; dy <= radius; ++dy) {
+            if (dx == 0 && dy == 0) continue;
+            tft->drawString(text, x + dx, y + dy, 1);
+        }
+    }
+    tft->setTextColor(textColor);
+    tft->drawString(text, x, y, 1);
+}
+#else
+static void drawOutlinedText(
+    const String &text, int32_t x, int32_t y, uint16_t textColor, uint16_t outlineColor, uint8_t outline
+) {
+    if (outline == 0) {
+        tft->setTextColor(textColor);
+        tft->drawString(text, x, y, 1);
+        return;
+    }
+
+    const uint8_t textSize = tft->getTextSize();
+    const int16_t textW = tft->textWidth(text, 1);
+    const int16_t textH = tft->fontHeight(1);
+    const int16_t spriteW = textW + 2 * outline;
+    const int16_t spriteH = textH + 2 * outline;
+
+    static tft_sprite sprite(tft);
+    static int16_t cachedW = 0;
+    static int16_t cachedH = 0;
+
+    if (cachedW != spriteW || cachedH != spriteH) {
+        sprite.deleteSprite();
+
+        if (!sprite.createSprite(spriteW, spriteH)) {
+            cachedW = 0;
+            cachedH = 0;
+
+            tft->setTextColor(textColor);
+            tft->drawString(text, x, y, 1);
+            return;
+        }
+
+        cachedW = spriteW;
+        cachedH = spriteH;
+    }
+
+    uint16_t transparentColor = 0;
+    while (transparentColor == textColor || transparentColor == outlineColor) { ++transparentColor; }
+
+    sprite.fillScreen(transparentColor);
+    sprite.setTextSize(textSize);
+    sprite.setTextColor(outlineColor);
+
+    const int8_t radius = static_cast<int8_t>(outline);
+
+    for (int8_t dx = -radius; dx <= radius; ++dx) {
+        for (int8_t dy = -radius; dy <= radius; ++dy) {
+            if (dx == 0 && dy == 0) continue;
+
+            sprite.drawString(text, outline + dx, outline + dy, 1);
+        }
+    }
+
+    sprite.setTextColor(textColor);
+    sprite.drawString(text, outline, outline, 1);
+
+    sprite.pushSprite(x - outline, y - outline, transparentColor);
+}
+#endif
+
 static inline void drawOptionsErase(const Opt_Coord &coord) {
     if (coord.boxW == 0 || coord.boxH == 0) return;
+#if defined(LAUNCHER_ROUND_DISPLAY) // the wheel leaves coord.bgcolor on the selection pill's colour
+    tft->fillRect(coord.boxX, coord.boxY, coord.boxW, coord.boxH, BGCOLOR);
+#else
     tft->fillRect(coord.boxX, coord.boxY, coord.boxW, coord.boxH, coord.bgcolor);
+#endif
     tft->display(false);
 }
 
@@ -80,6 +196,9 @@ static inline void drawOptionsErase(const Opt_Coord &coord) {
 ** Description:   set cursor to 0,0, screen and text to default color
 ***************************************************************************************/
 void resetTftDisplay(int x, int y, uint16_t fc, int size, uint16_t bg, uint16_t screen) {
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    if (y < tftHeight * 17 / 100) y = tftHeight * 17 / 100; // where the circle is wide enough to read
+#endif
     tft->setCursor(x, y);
     tft->fillScreen(screen);
     tft->setTextSize(size);
@@ -102,14 +221,24 @@ void setTftDisplay(int x, int y, uint16_t fc, int size, uint16_t bg) {
 ** Function name: TouchFooter
 ** Description:   Draw touch screen footer
 ***************************************************************************************/
+void drawTouchEsc() {
+#if defined(HAS_TOUCH) && !defined(LAUNCHER_ROUND_DISPLAY) // round: the top band is Back
+    tft->setTextColor(ALCOLOR, BGCOLOR);
+    tft->setTextSize(_fm);
+    tft->drawRightString("[ESC]", tftWidth - RES - 6, 3, 1);
+#endif
+}
+
 void TouchFooter(uint16_t color) {
 #if defined(HAS_TOUCH) && !defined(HAS_TOUCH_NO_BORDER)
-    tft->drawRoundRect(5 + RES, tftHeight + 2, tftWidth - 10 - 2 * RES, (_fm * LH + 4), 5, color);
+    const int height = TOUCH_FOOTER_HEIGHT > _fm * LH + 4 ? TOUCH_FOOTER_HEIGHT - 14 : _fm * LH + 4;
+    const int textY = tftHeight + 2 + (height - _fm * LH) / 2;
+    tft->drawRoundRect(5 + RES, tftHeight + 2, tftWidth - 10 - 2 * RES, height, 5, color);
     tft->setTextColor(color);
     tft->setTextSize(_fm);
-    tft->drawString("<<<", 11 + RES, tftHeight + 4);
-    tft->drawCentreString("SEL", tftWidth / 2, tftHeight + 4, 1);
-    tft->drawRightString(">>>", tftWidth - (RES + 11), tftHeight + 4, 1);
+    tft->drawString("<<<", 11 + RES, textY);
+    tft->drawCentreString("SEL", tftWidth / 2, textY, 1);
+    tft->drawRightString(">>>", tftWidth - (RES + 11), textY, 1);
 #endif
 }
 
@@ -119,12 +248,14 @@ void TouchFooter(uint16_t color) {
 ***************************************************************************************/
 void TouchFooter2(uint16_t color) {
 #if defined(HAS_TOUCH) && !defined(HAS_TOUCH_NO_BORDER)
-    tft->drawRoundRect(5 + RES, tftHeight + 2, tftWidth - 10 - 2 * RES, (_fm * LH + 4), 5, color);
+    const int height = TOUCH_FOOTER_HEIGHT > _fm * LH + 4 ? TOUCH_FOOTER_HEIGHT - 14 : _fm * LH + 4;
+    const int textY = tftHeight + 2 + (height - _fm * LH) / 2;
+    tft->drawRoundRect(5 + RES, tftHeight + 2, tftWidth - 10 - 2 * RES, height, 5, color);
     tft->setTextColor(color);
     tft->setTextSize(_fm);
-    tft->drawString("<<", 11 + RES, tftHeight + 4);
-    tft->drawCentreString("LAUNCHER", tftWidth / 2, tftHeight + 4, 1);
-    tft->drawRightString(">>", tftWidth - (RES + 11), tftHeight + 4, 1);
+    tft->drawString("<<", 11 + RES, textY);
+    tft->drawCentreString("LAUNCHER", tftWidth / 2, textY, 1);
+    tft->drawRightString(">>", tftWidth - (RES + 11), textY, 1);
 #endif
 }
 
@@ -141,17 +272,21 @@ void initDisplay(bool doAll) {
 
 #ifdef E_PAPER_DISPLAY // epaper display draws only once
     static bool runOnce = false;
-    if (runOnce) {
+    if (runOnce && !doAll) {
         vTaskDelay(50 / portTICK_PERIOD_MS);
         return;
-    } else {
-        runOnce = true;
     }
+    runOnce = true;
+
 #endif
 
     if (_name == 1) name = "u/bmorcelli";
     else if (_name == 2) name = "gh/bmorcelli";
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    roundScreenFrame(FGCOLOR);
+#else
     tft->drawRoundRect(3, 3, tftWidth - 6, tftHeight - 6, 5, FGCOLOR);
+#endif
 
     int matrixTopMargin = 10;
 #if defined(HAS_TOUCH) || defined(HAS_KEYBOARD) || defined(USE_CARDKB2)
@@ -175,6 +310,11 @@ void initDisplay(bool doAll) {
     int rowBufferY = _y;
 #endif
 
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    const bool nameInMatrix = false; // bottom-right corner is off the glass: drawn under the title
+#else
+    const bool nameInMatrix = true;
+#endif
     while (tft->getCursorY() < (tftHeight - (LH + 4))) {
         cor = launcherRandom(0, 11);
         tft->setTextSize(_fp);
@@ -208,7 +348,7 @@ void initDisplay(bool doAll) {
             }
             if (_y >= (tftHeight - (LH * _fp + LH * _fp / 2))) break;
             tft->setCursor(_x, _y);
-            if (_y > (tftHeight - (LH * _fm + LH * _fp / 2)) &&
+            if (nameInMatrix && _y > (tftHeight - (LH * _fm + LH * _fp / 2)) &&
                 _x >= (tftWidth - ((LW * _fp + 4) + LW * _fp * name.length()))) {
 #if defined(E_PAPER_DISPLAY)
                 if (batchRow) rowBuffer += name;
@@ -228,7 +368,7 @@ void initDisplay(bool doAll) {
                 _x += LW * _fp;
             }
         } else {
-            if (_y > (tftHeight - (LH * _fm + LH * _fp / 2)) &&
+            if (nameInMatrix && _y > (tftHeight - (LH * _fm + LH * _fp / 2)) &&
                 _x >= (tftWidth - ((LW * _fp + 4) + LW * _fp * name.length())))
                 _x += LW * _fp * name.length();
             else _x += LW * _fp;
@@ -248,9 +388,18 @@ void initDisplay(bool doAll) {
     }
 #endif
     tft->setTextSize(_fg);
-    tft->setTextColor(FGCOLOR);
-    // Both arms of the old #if TFT_HEIGHT > 200 here were the same line.
-    tft->drawCentreString("Launcher", tftWidth / 2, tftHeight / 2 - 10, 1);
+
+    const String title = "Launcher";
+    const int32_t titleX = (tftWidth - tft->textWidth(title, 1)) / 2;
+
+    drawOutlinedText(title, titleX, tftHeight / 2 - 10, FGCOLOR, BGCOLOR, 3);
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    tft->setTextSize(_fp);
+    drawOutlinedText(
+        name, (tftWidth - tft->textWidth(name, 1)) / 2, tftHeight / 2 + LH * _fg, FGCOLOR, BGCOLOR, 2
+    );
+#endif
+
     tft->setTextSize(_fg);
     tft->setTextColor(FGCOLOR);
 
@@ -291,6 +440,9 @@ void displayCurrentVersion(
     const String &name, const String &author, const String &version, const String &published_at,
     int versionIndex, JsonArray versions
 ) {
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    return roundDisplayCurrentVersion(name, author, version, published_at, versionIndex, versions.size());
+#endif
     // tft->fillScreen(BGCOLOR);
     tft->fillRect(0, tftHeight - 5, tftWidth, 5, BGCOLOR);
     tft->drawRoundRect(5, 5, tftWidth - 10, tftHeight - 10, 5, FGCOLOR);
@@ -346,7 +498,7 @@ void displayCurrentVersion(
 ** Function name: displayRedStripe
 ** Description:   Display Red Stripe with information
 ***************************************************************************************/
-void displayRedStripe(const String &text, uint16_t fgcolor, uint16_t bgcolor, bool keepAwake) {
+void displayRedStripe(const String &text, uint16_t fgcolor, uint16_t bgcolor, bool keepAwake, int yPos) {
     // save tft settings before showing the stripe
     int _size = tft->getTextSize();
     int _x = tft->getCursorX();
@@ -371,8 +523,13 @@ void displayRedStripe(const String &text, uint16_t fgcolor, uint16_t bgcolor, bo
     int size = text.length() * LW * _fm < (tft->width() - 2 * _fm * LW) ? _fm : _fp;
     int paddingX = 8;
     int paddingY = 5;
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    int rectX = tftWidth / 10; // 80% wide and at most 55% tall stays inside the circle
+    int rectW = tftWidth - 2 * rectX;
+#else
     int rectX = 10;
     int rectW = tftWidth - 20;
+#endif
     int maxLineChars = (rectW - 2 * paddingX) / (LW * size);
     if (maxLineChars < 1) maxLineChars = 1;
 
@@ -418,9 +575,13 @@ void displayRedStripe(const String &text, uint16_t fgcolor, uint16_t bgcolor, bo
 
     int lineHeight = size * LH;
     int rectH = static_cast<int>(lines.size()) * lineHeight + 2 * paddingY;
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    int maxRectH = tftHeight * 55 / 100;
+#else
     int maxRectH = tftHeight > 20 ? tftHeight - 20 : tftHeight;
+#endif
     if (rectH > maxRectH) rectH = maxRectH;
-    int rectY = tftHeight / 2 - rectH / 2;
+    int rectY = yPos >= 0 ? yPos : tftHeight / 2 - rectH / 2;
     if (rectY < 0) rectY = 0;
 
     tft->fillRoundRect(rectX, rectY, rectW, rectH, 7, bgcolor);
@@ -473,6 +634,9 @@ void displayMsg(String txt, bool waitKeyPress) { displayError(txt, waitKeyPress)
 ***************************************************************************************/
 void progressHandler(size_t progress, size_t total) {
     vTaskDelay(pdMS_TO_TICKS(2));
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    return roundProgress(progress, total);
+#endif
 #if defined(E_PAPER_DISPLAY)
     static unsigned long lastUpdate = 0;
 #endif
@@ -557,6 +721,9 @@ Opt_Coord drawOptions(
     static int lastBoxX = -1;
     static int lastBoxY = -1;
 
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    if (!border) return roundDrawOptions(idx, opt, t_menu, fgcolor, bgcolor, forceFullRedraw);
+#endif
     int index = idx;
     uint16_t alcolor = ALCOLOR;
 #ifdef E_PAPER_DISPLAY
@@ -577,7 +744,7 @@ Opt_Coord drawOptions(
     if (index >= arraySize) index = arraySize - 1;
 
     int lineHeight = _fm * LH;
-    const int rowSpacing = 4;
+    const int rowSpacing = TOUCH_ROW_SPACING;
     const int paddingTop = 4;
     const int paddingBottom = 4;
     const int paddingSide = 4;
@@ -587,6 +754,16 @@ Opt_Coord drawOptions(
     int boxX = border ? (tftWidth - contentWidth) / 2 : 2;
 
     int availableHeight = border ? (tftHeight - 20) : (tftHeight - 4);
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    if (border) { // as tall as the box can be with its corners still inside the circle
+        const int r = (tftWidth < tftHeight ? tftWidth : tftHeight) / 2, hw = contentWidth / 2 + 4;
+        availableHeight = 2 * static_cast<int>(sqrtf(static_cast<float>(r * r - hw * hw))) - 8;
+#if defined(HAS_TOUCH) // and clear of the Back / Select bands (roundBackButton, roundSelectButton)
+        const int bands = tftHeight - 2 * (r * 3 / 10) - 8;
+        if (availableHeight > bands) availableHeight = bands;
+#endif
+    }
+#endif
     int minHeight = lineHeight + paddingTop + paddingBottom;
     if (availableHeight < minHeight) availableHeight = minHeight;
 
@@ -714,6 +891,15 @@ Opt_Coord drawOptions(
     tft->setTextSize(_fm);
 
     if (!partialRedraw) {
+        if (border) drawTouchEsc();
+#if defined(LAUNCHER_ROUND_DISPLAY) && defined(HAS_TOUCH)
+        if (border) { // no [ESC] corner or footer on a circle: tap targets above and below the box
+            tft->fillScreen(bgcolor); // what the previous screen leaves around the box reads as clutter
+            roundBackButton(fgcolor, bgcolor);
+            roundSelectButton(fgcolor, bgcolor);
+            tft->setTextSize(_fm); // the rows below are measured in the current font
+        }
+#endif
         if (border) {
             if (firstItemSelected) tft->fillRoundRect(boxX, boxY, contentWidth, contentHeight, 5, bgcolor);
             tft->drawRoundRect(boxX, boxY, contentWidth, contentHeight, 5, fgcolor);
@@ -745,7 +931,13 @@ Opt_Coord drawOptions(
         }
 
         MenuOptions navItem("", isUp ? "-" : "+", nullptr, true, false);
-        navItem.setCoords(boxX + paddingSide, rowTop, lineWidth, lineHeight + rowSpacing);
+        // The touch target is centred on the row: half the gap above and below.
+        navItem.setCoords(
+            boxX + paddingSide,
+            rowTop - (rowIndex ? rowSpacing / 2 : 0),
+            lineWidth,
+            lineHeight + (rowIndex ? rowSpacing : rowSpacing / 2)
+        );
         t_menu.push_back(navItem);
 
         rowIndex++;
@@ -763,8 +955,8 @@ Opt_Coord drawOptions(
             tft->fillRect(rowLeft, rowTop - rowSpacing, lineWidth, rowSpacing, bgcolor);
         int prefixWidth = 0;
         int cursorX = rowLeft;
+        int escWidth = 0; // the [ESC] label's share of the first row (touch only)
 #ifdef HAS_TOUCH
-        int escWidth = 0;
         bool showEscLabel = (!border && i == 0);
 #endif
 #ifdef HAS_TOUCH
@@ -819,23 +1011,45 @@ Opt_Coord drawOptions(
         int labelCharLimit = labelWidth / charWidth;
         if (labelCharLimit < 1) labelCharLimit = 1;
 
+        // ShrinkToFit (CFG): a label too long for the row font uses the smaller one,
+        // scrolling in it (displayScrollingText) when it still does not fit.
+        int labelY = rowTop;
+        uint8_t labelSize = _fm;
+        if (ShrinkToFit && static_cast<int>(opt[optionIndex].label.length()) > labelCharLimit && _fp < _fm) {
+            labelSize = _fp;
+            tft->setTextSize(_fp);
+            labelY += (lineHeight - LH * _fp) / 2;
+            labelCharLimit = labelWidth / (LW * _fp);
+        }
+        ++labelCharLimit; // snprintf and the marquee both reserve one byte for NUL.
         char txt[labelCharLimit];
         snprintf(txt, sizeof(txt), "%-*s", labelCharLimit, opt[optionIndex].label.c_str());
 
         if (rowNeedsPaint) {
-            tft->setCursor(labelX, rowTop);
+            // The small font covers only part of the row: clear the rest, or the
+            // previous page shows through above and below the label.
+            if (labelSize != _fm) tft->fillRect(labelX, rowTop, labelWidth, lineHeight, bgcolor);
+            tft->setCursor(labelX, labelY);
             tft->setTextColor(color, bgcolor);
             tft->print(txt);
         }
+        tft->setTextSize(_fm);
 
         MenuOptions optItem(String(optionIndex), "", nullptr, true, optionIndex == index);
-        optItem.setCoords(labelX, rowTop, 0 > labelWidth ? 0 : labelWidth, lineHeight + rowSpacing);
+        // The whole row bar the [ESC] label, centred like the nav lines.
+        optItem.setCoords(
+            rowLeft,
+            rowTop - (rowIndex ? rowSpacing / 2 : 0),
+            lineWidth - escWidth,
+            lineHeight + (rowIndex ? rowSpacing : rowSpacing / 2)
+        );
         t_menu.push_back(optItem);
 
         if (optionIndex == index) {
             coord.x = labelX;
-            coord.y = rowTop;
+            coord.y = labelY;
             coord.size = labelCharLimit;
+            coord.textSize = labelSize;
             coord.fgcolor = color;
             coord.bgcolor = bgcolor;
         }
@@ -875,14 +1089,17 @@ void drawMainMenu(std::vector<MenuOptions> &opt, int index, bool forceFullRedraw
     // The grid layout (position/size per item) never changes between calls in the same
     // session, so all other icons stay pixel-identical and don't need to be touched.
     static int lastIndex = -1;
-    static int bat = 0;
-    static bool wifi = false;
 
     uint8_t size = opt.size();
     if (size < 1) {
         displayRedStripe("No options available");
         return;
     }
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    roundDrawMainMenu(opt, index, forceFullRedraw);
+    tft->display(false);
+    return;
+#endif
     bool compactOneLine = tftHeight <= 90;
     int cols = compactOneLine ? 5 : 3; // Number of columns based on height
     int visibleItems = compactOneLine && size > cols ? cols : size;
@@ -953,6 +1170,11 @@ void drawMainMenu(std::vector<MenuOptions> &opt, int index, bool forceFullRedraw
 
         if (i == index) {
             // Selected item
+            // Clear the two exposed corners of the old inset outline.
+            if (!fullRedraw) {
+                tft->fillRect(x + w - 12, y, 12, 12, BGCOLOR);
+                tft->fillRect(x, y + h - 12, 12, 12, BGCOLOR);
+            }
             tft->fillRoundRect(x + 6, y + 6, w - 6, h - 6, 5, DARKGREY);
             tft->fillRoundRect(x, y, w - 6, h - 6, 5, selectedColor);
             tft->setTextColor(BGCOLOR, selectedColor);
@@ -973,9 +1195,10 @@ void drawMainMenu(std::vector<MenuOptions> &opt, int index, bool forceFullRedraw
                     drawH = h;
                 }
             }
-            // Clear residue from previous selected state: top-left (button) and bottom-right (shadow)
-            tft->fillRect(x, y, 4, 4, BGCOLOR);
-            tft->fillRect(x + w - 4, y + h - 4, 4, 4, BGCOLOR);
+            // Cover the full six-pixel selection offset at both corners.
+            // The rounded outlines below leave gaps in the fifth and sixth pixels.
+            tft->fillRect(x, y, 6, 6, BGCOLOR);
+            tft->fillRect(x + w - 6, y + h - 6, 6, 6, BGCOLOR);
             // Non-selected item
             tft->drawRoundRect(drawX, drawY, drawW, drawH, 5, BGCOLOR);
             tft->drawRoundRect(drawX + 1, drawY + 1, drawW - 2, drawH - 2, 5, BGCOLOR);
@@ -1002,18 +1225,54 @@ void drawMainMenu(std::vector<MenuOptions> &opt, int index, bool forceFullRedraw
         tft->setTextSize(maxIconTextSize);
         drawDeviceBorder();
         TouchFooter();
-        bat = 0;
-        wifi = false;
     }
-    int _bat = getBattery();
-    if (bat != _bat && _bat > 0) {
-        drawBatteryStatus(_bat);
-        bat = _bat;
-    }
-    bool _wifi = launcherWifiIsConnected();
-    if (_wifi && wifi != _wifi) drawWifiStatus(bat > 0);
-    wifi = _wifi;
+    drawStatusIcons(fullRedraw);
     tft->display(false);
+}
+
+/***************************************************************************************
+** Function name: drawStatusIcons
+** Description:   Repaints the battery/wifi icons of the main menu header when their state
+**                 changed (or always, after a full redraw). Returns true if anything was drawn.
+***************************************************************************************/
+bool drawStatusIcons(bool reset) {
+    static int bat = 0;
+    static bool chg = false;
+    static uint8_t link = 0;
+    if (reset) {
+        bat = 0;
+        link = 0;
+    }
+    bool changed = false;
+    int _bat = getBattery();
+    bool _chg = isCharging();
+    if ((bat != _bat || chg != _chg) && _bat > 0) {
+        drawBatteryStatus(_bat, _chg);
+        bat = _bat;
+        chg = _chg;
+        changed = true;
+    }
+    uint8_t current = launcherWifiIsConnected() ? 1 : 0;
+#if defined(M5STACK_COREP4X)
+    if (p4xEthernetReady()) current = 2;
+    if (link != current || changed) {
+        const int x = tftWidth - 160;
+        tft->fillRect(x, 7, 48, 24, BGCOLOR);
+        if (current) {
+            tft->setTextSize(_fp);
+            tft->setTextColor(FGCOLOR, BGCOLOR);
+            tft->drawString(current == 2 ? "LAN" : "WiFi", x, 12, 1);
+        }
+        changed = true;
+    }
+#else
+    if (current && link != current) {
+        drawWifiStatus(bat > 0);
+        changed = true;
+    }
+#endif
+    link = current;
+    return changed;
 }
 /***************************************************************************************
 ** Function name: launcherBootAppShortcuts
@@ -1065,11 +1324,28 @@ int drawBootAppShortcuts(std::vector<MenuOptions> &opt) {
     int maxNameChars = (boxW - 6) / (LW * _fm);
     if (maxNameChars < 1) maxNameChars = 1;
 
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    int rowX = 4, rowW = tftWidth - 8;
+    roundBootCardsArea(0, boxH, rowX, y, rowW);
+    maxCols = rowW / minBoxW;
+    if (maxCols < 1) maxCols = 1;
+    if (maxCols > size) maxCols = size;
+    boxW = rowW / maxCols;
+    maxNameChars = (boxW - 6) / (LW * _fm);
+    if (maxNameChars < 1) maxNameChars = 1;
+#endif
     for (int i = 0; i < size; ++i) {
         int col = i % maxCols;
         int row = i / maxCols;
+#if defined(LAUNCHER_ROUND_DISPLAY)
+        roundBootCardsArea(row, boxH, rowX, y, rowW);
+        int x = rowX + (rowW - boxW * (size - row * maxCols < maxCols ? size - row * maxCols : maxCols)) / 2 +
+                col * boxW;
+        int by = y;
+#else
         int x = 4 + col * boxW;
         int by = y + row * (boxH + 2);
+#endif
         opt[i].setCoords(x, by, boxW - 2, boxH);
 
         // tft->fillRoundRect(x, by, boxW - 2, boxH, 3, BGCOLOR);
@@ -1090,8 +1366,30 @@ int drawBootAppShortcuts(std::vector<MenuOptions> &opt) {
     }
 
     int rows = (size + maxCols - 1) / maxCols;
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    return y + boxH + 2;
+#endif
     return y + rows * (boxH + 2);
 }
+void drawScreenFrame(uint16_t color) {
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    roundScreenFrame(color);
+#else
+    tft->drawRoundRect(5, 5, tftWidth - 10, tftHeight - 10, 5, color);
+#endif
+}
+
+// Top-left of the battery gauge; the wifi icon sits left of it. Top-right of
+// the header normally, low in the middle of the dial on round panels.
+static void statusOrigin(int &bx, int &by) {
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    roundStatusOrigin(bx, by);
+#else
+    bx = tftWidth - 42 - RES;
+    by = 7;
+#endif
+}
+
 void drawDeviceBorder() {
     tft->drawRoundRect(5, 5, tftWidth - 10, tftHeight - 10, 5, FGCOLOR);
     tft->drawLine(5, (6 + 6 + _fp * LH + 5), tftWidth - 6, (6 + 6 + _fp * LH + 5), FGCOLOR);
@@ -1102,11 +1400,13 @@ void drawWifiStatus(bool hasBattery) {
     int u = size / 4;
     if (u < 1) u = 1;
     const int gap = 4;
-    int batteryLeft = tftWidth - 5 - (LW * _fp * 4 * hasBattery + 40) - RES;
+    int sx, sy;
+    statusOrigin(sx, sy);
+    int batteryLeft = sx - 3 - LW * _fp * 4 * hasBattery;
     int cx = batteryLeft - gap - 3 * u;
-    int by = 7 + (_fp * LH + 9) / 2 + u;
+    int by = sy + (_fp * LH + 9) / 2 + u;
     int dot = u < 2 ? 2 : u;
-    tft->fillRect(cx - 3 * u - 1, 6, 6 * u + 3, 4 * u + dot + 2, BGCOLOR);
+    tft->fillRect(cx - 3 * u - 1, sy - 1, 6 * u + 3, 4 * u + dot + 2, BGCOLOR);
     int thick = size / 8;
     if (thick < 1) thick = 1;
     for (int k = 1; k <= 3; ++k) {
@@ -1121,17 +1421,41 @@ void drawWifiStatus(bool hasBattery) {
     tft->fillRect(cx - dot / 2, by - dot / 2 + 2, dot, dot, FGCOLOR);
 }
 
-void drawBatteryStatus(uint8_t bat) {
-    tft->drawRoundRect(tftWidth - 42 - RES, 7, 34, _fp * LH + 9, 2, FGCOLOR);
+void drawBatteryStatus(uint8_t bat, bool charging) {
+    int bx, by;
+    statusOrigin(bx, by);
+    tft->drawRoundRect(bx, by, 34, _fp * LH + 9, 2, FGCOLOR);
     tft->setTextSize(_fp);
     tft->setTextColor(FGCOLOR, BGCOLOR);
     // Excludes the Marauder Mini and anything else that short: no room for a
     // percentage beside the gauge.
-    if (panelHeight() > 140) tft->drawRightString("  " + String(bat) + "%", tftWidth - 45 - RES, 12, 1);
-    tft->fillRoundRect(tftWidth - 40 - RES, 9, 30, _fp * LH + 5, 2, BGCOLOR);
-    tft->fillRoundRect(tftWidth - 40 - RES, 9, 30 * bat / 100, _fp * LH + 5, 2, FGCOLOR);
-    tft->drawLine(tftWidth - 30 - RES, 9, tftWidth - 30 - RES, 9 + _fp * LH + 6, BGCOLOR);
-    tft->drawLine(tftWidth - 20 - RES, 9, tftWidth - 20 - RES, 9 + _fp * LH + 6, BGCOLOR);
+    if (panelHeight() > 140) tft->drawRightString("  " + String(bat) + "%", bx - 3, by + 5, 1);
+    tft->fillRoundRect(bx + 2, by + 2, 30, _fp * LH + 5, 2, BGCOLOR);
+    tft->fillRoundRect(bx + 2, by + 2, 30 * bat / 100, _fp * LH + 5, 2, FGCOLOR);
+    tft->drawLine(bx + 12, by + 2, bx + 12, by + 8 + _fp * LH, BGCOLOR);
+    tft->drawLine(bx + 22, by + 2, bx + 22, by + 8 + _fp * LH, BGCOLOR);
+    if (!charging) return;
+    // Lightning bolt centred on the gauge. Its body takes the opposite colour of the bar
+    // under the centre and a halo in the other colour outlines it over the rest of the bar.
+    const int cx = bx + 17;
+    const int t = by + 3, b = by + 5 + _fp * LH, cy = (t + b) / 2;
+    const int u = (_fp * LH + 5) / 5;
+    const bool full = bat > 50;
+    const uint16_t halo = full ? FGCOLOR : BGCOLOR;
+    const uint16_t body = full ? BGCOLOR : FGCOLOR;
+    const int8_t offs[][2] = {
+        {-2, 0 },
+        {2,  0 },
+        {0,  -1},
+        {0,  1 },
+        {0,  0 }
+    };
+    for (const auto &o : offs) {
+        uint16_t c = (o[0] || o[1]) ? halo : body;
+        const int x = cx + o[0], y = o[1];
+        tft->fillTriangle(x + u, t + y, x - 2 * u, cy + 1 + y, x, cy + 1 + y, c);
+        tft->fillTriangle(x - u, b + y, x + 2 * u, cy - 1 + y, x, cy - 1 + y, c);
+    }
 }
 
 /*********************************************************************
@@ -1181,10 +1505,19 @@ int loopOptions(std::vector<Option> &options, bool bright, uint16_t al, uint16_t
             displayScrollingText(txt, coord);
         }
 
-#if defined(HAS_ENCODER) || defined(HAS_TOUCH) || defined(HAS_KEYBOARD)
+// With one button LongPress means Select is on its way, not that Prev is held
+#if defined(HAS_ENCODER) || defined(HAS_TOUCH) || defined(HAS_KEYBOARD) || defined(HAS_1_BUTTON)
 #if defined(HAS_TOUCH)
-        if (border == false) EscPress = false;
+        // touchHeatMap only raises Esc from the [ESC] corner, never from list rows,
+        // so it is kept for borderless lists too.
         if (touchPoint.pressed) {
+#if defined(LAUNCHER_ROUND_DISPLAY)
+            // A box that does not fill the circle has Back / Select bands around it.
+            if (border) {
+                if (roundBackHit(touchPoint.x, touchPoint.y)) EscPress = true;
+                else if (roundSelectHit(touchPoint.x, touchPoint.y)) SelPress = true;
+            }
+#endif
             for (auto item : list) {
                 if (item.contain(touchPoint.x, touchPoint.y)) {
                     resetGlobals();
@@ -1222,13 +1555,14 @@ int loopOptions(std::vector<Option> &options, bool bright, uint16_t al, uint16_t
                 LongPressTmp = launcherMillis();
             }
             if (LongPress && launcherMillis() - LongPressTmp < 700) {
-                if (!PrevPress) {
+                if (!launcherKeyHeld(PrevPress)) {
                     AnyKeyPress = false;
                     if (index == 0) index = options.size() - 1;
                     else if (index > 0) index--;
                     LongPress = false;
                     redraw = true;
                 }
+#if !defined(E_PAPER_DISPLAY) // e-paper would only show it after a refresh; it would linger in the buffer
                 if (launcherMillis() - LongPressTmp > 200)
                     tft->drawArc(
                         tftWidth / 2,
@@ -1240,12 +1574,19 @@ int loopOptions(std::vector<Option> &options, bool bright, uint16_t al, uint16_t
                         FGCOLOR - 0x1111,
                         BGCOLOR
                     );
+#endif
                 if (launcherMillis() - LongPressTmp > 700) { // longpress detected to exit
                     LongPress = false;
                     check(PrevPress);
-                    exit = true;
-                    break;
+                    return -1; // like Esc: callers that loop while the index is >= 0 must stop
                 } else goto WAITING;
+            } else if (LongPress) {
+                // Held past 700 ms between two passes. The check above only catches it while the
+                // arc is being drawn, so a fast pass (e-paper draws into RAM) never left the list
+                // and Prev stayed dead until something cleared LongPress.
+                LongPress = false;
+                check(PrevPress);
+                return -1;
             }
         }
 #if defined(HAS_5_BUTTONS) || defined(USE_CARDKB2)
@@ -1272,15 +1613,9 @@ int loopOptions(std::vector<Option> &options, bool bright, uint16_t al, uint16_t
         }
 
 #if defined(HAS_TOUCH)
-        if (border == false) {
-            if (escRequested || returnToMenu || exit) return -1;
-            EscPress = false; // swallow any stray heat-map ESC over the list rows
-        } else {
-            if (check(EscPress) || returnToMenu || exit) return -1;
-        }
-#else
-        if (check(EscPress) || returnToMenu || exit) return -1;
+        if (escRequested) return -1; // the [ESC] item of a borderless list
 #endif
+        if (check(EscPress) || returnToMenu || exit) return -1;
     }
 
 #if defined(E_PAPER_DISPLAY) && defined(USE_M5GFX)
@@ -1305,6 +1640,7 @@ void loopVersions(const String &_fid) {
     bool redraw = true;
 
     LongPressTmp = launcherMillis();
+    resetGlobals();
     while (1) {
         if (returnToMenu) break; // Stops the loop to get back to Main menu
 
@@ -1318,7 +1654,14 @@ void loopVersions(const String &_fid) {
             );
             redraw = false;
             tft->display(false);
+            resetGlobals();
         }
+#if defined(LAUNCHER_ROUND_DISPLAY) && defined(HAS_TOUCH)
+        if (touchPoint.pressed) {
+            roundVersionsTouch(touchPoint.x, touchPoint.y);
+            touchPoint.pressed = false;
+        }
+#endif
         /* DW Btn to next item */
         if (check(NextPress)) {
             versionIndex++;
@@ -1419,12 +1762,12 @@ void loopVersions(const String &_fid) {
             redraw = true;
         }
     }
-Sucesso:
-    if (!returnToMenu) { return (void)releaseHeapObjectsAndReboot(); }
 
-// quando sair, redesenhar a tela
 SAIR:
-    if (!returnToMenu) tft->fillScreen(BGCOLOR);
+#ifndef E_PAPER_DISPLAY
+    tft->fillScreen(BGCOLOR);
+#endif
+    returnToMenu = false;
 }
 
 /*********************************************************************
@@ -1492,6 +1835,7 @@ RESTART:
     options.push_back({"[Main Menu]", [=]() { returnToMenu = true; }, ALCOLOR});
 
     tft->fillScreen(BGCOLOR);
+    resetGlobals();
     index = loopOptions(options, false, FGCOLOR, BGCOLOR, false, index);
     if (currentIndex >= 0) loopVersions(doc["items"][currentIndex]["fid"].as<String>());
     if (refine) {
@@ -1527,6 +1871,7 @@ RESTART:
              }},
             {"Back to list", [&]() { yield(); }}
         };
+        resetGlobals();
         loopOptions(opt);
     }
     if (!returnToMenu && index >= 0) goto RESTART;
@@ -1546,9 +1891,17 @@ void tftprintln(const String &txt, int margin, int numlines) {
     int x = tft->getCursorX();
     int start = 0;
     while (size > 0 && numlines > 0) {
-        if (tft->getCursorX() < margin) tft->setCursor(margin, tft->getCursorY());
-        nchars = (tftWidth - tft->getCursorX() - margin) /
+        int m = margin;
+#if defined(LAUNCHER_ROUND_DISPLAY)
+        int inset = tftWidth / 2 - roundBandHalf(tft->getCursorY(), LH * tft->getTextSize()) + 4;
+        if (inset > m) m = inset;
+#endif
+        if (tft->getCursorX() < m) tft->setCursor(m, tft->getCursorY());
+        nchars = (tftWidth - tft->getCursorX() - m) /
                  (6 * tft->getTextSize()); // 6 pixels of width fot a letter size 1
+#if defined(LAUNCHER_ROUND_DISPLAY)
+        if (nchars < 1) nchars = 1;
+#endif
         tft->println(rem.substring(0, nchars));
         rem = rem.substring(nchars);
         size -= nchars;
@@ -1569,15 +1922,69 @@ void tftprint(const String &txt, int margin, int numlines) {
     bool prim = true;
     while (size > 0 && numlines > 0) {
         if (!prim) { tft->println(); }
-        if (tft->getCursorX() < margin) tft->setCursor(margin, tft->getCursorY());
-        nchars = (tftWidth - tft->getCursorX() - margin) /
+        int m = margin;
+#if defined(LAUNCHER_ROUND_DISPLAY)
+        int inset = tftWidth / 2 - roundBandHalf(tft->getCursorY(), LH * tft->getTextSize()) + 4;
+        if (inset > m) m = inset;
+#endif
+        if (tft->getCursorX() < m) tft->setCursor(m, tft->getCursorY());
+        nchars = (tftWidth - tft->getCursorX() - m) /
                  (6 * tft->getTextSize()); // 6 pixels of width fot a letter size 1
+#if defined(LAUNCHER_ROUND_DISPLAY)
+        if (nchars < 1) nchars = 1;
+#endif
         tft->print(rem.substring(0, nchars));
         rem = rem.substring(nchars);
         size -= nchars;
         numlines--;
         prim = false;
     }
+}
+
+/***************************************************************************************
+** Function name: displayWebUiInfo
+** Description:   the "server running" screen: address and credentials. `ip` may
+**                hold two lines ("LAN ...\nWiFi ..."), each already labelled.
+***************************************************************************************/
+void displayWebUiInfo(const String &ip) {
+    const int split = ip.indexOf('\n');
+#if defined(LAUNCHER_ROUND_DISPLAY)
+    const int h = tftHeight;
+    tft->fillScreen(BGCOLOR);
+    roundScreenFrame(ALCOLOR);
+    roundCentreLine("Launcher WebUI", h * 17 / 100, _fm, ALCOLOR, BGCOLOR);
+    roundCentreLine("http://launcher.local", h * 27 / 100, _fp, FGCOLOR, BGCOLOR);
+    if (split < 0) roundCentreLine(ip, h * 38 / 100, _fm, ~BGCOLOR, BGCOLOR);
+    else {
+        roundCentreLine(ip.substring(0, split), h * 35 / 100, _fm, ~BGCOLOR, BGCOLOR);
+        roundCentreLine(ip.substring(split + 1), h * 42 / 100, _fm, ~BGCOLOR, BGCOLOR);
+    }
+    roundCentreLine("Usr: " + String(wui_usr), h * 50 / 100, _fm, ~BGCOLOR, BGCOLOR);
+    roundCentreLine("Pwd: " + String(wui_pwd), h * 59 / 100, _fm, ~BGCOLOR, BGCOLOR);
+    roundCentreLine("press Sel to stop", h * 76 / 100, _fp, ALCOLOR, BGCOLOR);
+#else
+    tft->drawRoundRect(5, 5, tftWidth - 10, tftHeight - 10, 5, ALCOLOR);
+    tft->fillRoundRect(6, 6, tftWidth - 12, tftHeight - 12, 5, BGCOLOR);
+    setTftDisplay(7, 7, ALCOLOR, _fp, BGCOLOR);
+    tft->drawCentreString("-= Launcher WebUI =-", tftWidth / 2, 0, 8);
+    // Short panels pull the URL and the body up.
+    const bool shortPanel = panelHeight() < 200;
+    tft->drawCentreString("http://launcher.local", tftWidth / 2, shortPanel ? 17 : 22, 1);
+    setTftDisplay(7, shortPanel ? 26 : 47, ~BGCOLOR, _fp, BGCOLOR);
+    tft->setTextSize(_fm);
+    if (split < 0) {
+        tft->print("IP ");
+        tftprintln(ip, 10, 1);
+    } else {
+        tftprintln(ip.substring(0, split), 10, 1);
+        tftprintln(ip.substring(split + 1), 10, 1);
+    }
+    tftprintln("Usr: " + String(wui_usr), 10, 1);
+    tftprintln("Pwd: " + String(wui_pwd), 10, 1);
+    setTftDisplay(7, tftHeight - 39, ALCOLOR, _fp);
+    tft->drawCentreString("press Sel to stop", tftWidth / 2, tftHeight - 15, 1);
+#endif
+    tft->display(false);
 }
 
 /***************************************************************************************

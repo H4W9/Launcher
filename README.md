@@ -13,6 +13,8 @@ Join our [Discord community](https://discord.gg/BE9by2a2FF)
 * Use M5Burner, or
 * Download the .bin file from Releases for your device and use https://web.esphome.io/ or esptool.py to flash the file `Launcher-{YourDevice}.bin` to your device.
 
+For the [Heltec WiFi LoRa 32 Expansion Kit V2](boards/heltec-lora32-expansion-v2/connections.md), see the board guide for installation, button controls and recovery.
+
 ## How to Use
 * Turn your device on
 * Press Sel (Enter) on the Launcher start screen to get into Launcher
@@ -75,7 +77,7 @@ Join our [Discord community](https://discord.gg/BE9by2a2FF)
 - Create partitions
 - Delete partitions
 - Format partitions
-- Back up data partitions (SPIFFS or FAT)
+- Back up data partitions (SPIFFS or FAT) and APP partitions (firmware slots)
 - Restore data partitions (SPIFFS or FAT)
 - Resize partitions
 </details>
@@ -98,15 +100,71 @@ Things that need to be done in future updates
 * [ ] Move to ESP-IDF Platform
 
 ## Latest Changelog
-* 2.10.0:
-     * [ ] Port to [SeeedStudio reTerminal D1001 8"](https://www.seeedstudio.com/reTerminal-D1001-p-6729.html)
-     * [ ] Port to [SeeedStudio reTerminal E1001 Monochrome e-Paper Display](https://www.seeedstudio.com/reTerminal-E1001-p-6534.html)
-     * [ ] Port to [SeeedStudio XIAO ESP32C5](https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32C5-p-6609.html) on **Headless** environment
-     * [ ] Port to [SeeedStudio XIAO ESP32S3 Plus](https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32S3-Plus-p-6361.html) on **Headless** environment
-     * [x] Port to [SeeedStudio SenseCAP Indicator](https://www.seeedstudio.com/SenseCAP-Indicator-D1L-for-Meshtastic-p-6304.html)
+* 3.2.0 (WIP):
+     * **NEW:** `OTG` Option on Main Menu, to open Thumb driver (pendrive) as memory expansion, in case you don't have a suitable SD Card. For now it is available only on M5Stack Tab5 and CoreP4X, using the USB-A port, which supplies the 5V the drive needs. Thanks to @Shurko-3 https://github.com/bmorcelli/Launcher/issues/437 and @hestela https://github.com/bmorcelli/Launcher/pull/530 for the idea. I haven't used your implementation, but enhanced it to make use less flash memory.
+     * **NEW:** Option to backup App. If you install a firmware directly from OTA, you can make a backup of it, without needing to download it again, Thanks to @stelios333
+     * **CHANGED:** T-Deck Max now starts with Modem, GPS and backlight powered off, thanks to @pavelmachek
+     * **CHANGED:** SDCard now mounts after bootscreen, allowing different methods of mounting SD (MMC or SPI) to work properly after start up, thanks to @zeiphon
+     * **FIXED:** CoreS3 screen issues and orientation. Now it detects StackChan variant and sets it to the proper OTA listing
+     * **FIXED:** USB-MSC not comming back to UART after use, thanks to @dcarnicer
+     * **FIXED:** Tab5 Reboot process, changed SD to SDIO and enhanced SD compatibility with other firmwares that use SPI
+     * **FIXED:** ES3C28P display issue due to framework upgrade
+     * **FIXED:** Serial upload process that were stopping in the middle.
+     * **Port to** [M5Stack Core P4X](https://shop.m5stack.com/products/m5stack-corep4x-dev-kit-with-2-64-inch-display-esp32-p4?ref=Pirata), thanks to @valleytechsolutions
+     * **Port to** [M5Stack Tough C5](https://shop.m5stack.com/products/m5stack-toughc5-iot-dev-kit-esp32-c5?ref=Pirata), thanks to @valleytechsolutions
+     * **Port to** [M5Stack Chain Captain](https://shop.m5stack.com/products/chain-captain-dev-kit-esp32-s3?ref=Pirata)
+     * **Port to** [M5Stack Stopwatch](https://shop.m5stack.com/products/m5stack-stopwatch-dev-kit-esp32-s3?ref=Pirata)
+     * **Port to** [M5Stack Dial](https://shop.m5stack.com/products/m5stack-dial-v1-1?ref=Pirata) (v1.0 and v1.1)
+     * **Port to** [Espressif Mosaico](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/user_guide.html), thanks to @valleytechsolutions
+     * **Port to** [SeeedStudio MeshPager X2](https://wiki.seeedstudio.com/pt-br/meshpager_x2_intro/)
+     * **Port to** [SeeedStudio SenseCAP Watcher W1-A](https://wiki.seeedstudio.com/watcher/)
+     * **Port to** [Waveshare ESP32-S31 Touch LCD 4.3C](https://docs.waveshare.com/ESP32-S31-Touch-LCD-4.3C) Thanks to @valleytechsolutions
+     * **Port to** [Waveshare ESP32-S3 e-Paper 3.97](https://docs.waveshare.com/ESP32-S3-ePaper-3.97) Thanks to @dcarnicer
+     * **Port to:** [Fatalcore Custom board](https://github.com/Teapot174/fatalcore) by @Teapot174
+
+
+* 3.1.0:
+     * [x] Moved to pioarduino 4.0 based framework (ESP-IDF 6.1.1)
+     * [x] **NEW:** Now, when installing a fiwmare, Launcher checks (by the filename) if there is a simillar firmware installed, that migh be a different version, and shows an option to Update this slot, updating all the backup entries to this newer file version, not creating a second entry on the flash memory.
+     * [x] **Fix:** Improve SD Card compatibility, bringing back Cards that used to work on previous versions of Launcher and stopped working after move to IDF 5.x based frameworks, special thanks to @Scrayil for pointing the solution
+     * [x] **Fix:** issue that cause Wifi password corruption, thanks to @fermintm
+     * [x] **Fix:** issue that causes SeeedStudio ReTerminal Sticky to no get back to Launcher, thanks to @Fede-26
+     * [x] Port to [M5Stack AtomS3](https://shop.m5stack.com/products/atoms3r-dev-kit?variant=45605332615425&ref=Pirata)
+     * [x] Port to [Espressif ESP32-S31 Korvo-1](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp32-s31-korvo-1/user_guide.html)
+     * [x] Port to [Waveshare ESP32-P4-WIFI5 5inch display](https://www.waveshare.com/esp32-p4-wifi6-touch-lcd-5.htm?aff_id=179888) thanks to @fermintm
+     * [x] Port to [Waveshare ESP32-C3 LCD 1.47"](https://www.waveshare.com/esp32-c3-lcd-1.47.htm?aff_id=179888), thanks to @ApexDevelopment
+     * [x] Port to [Waveshare ESP32-C6 Touch LCD 2.8"](https://www.waveshare.com/esp32-c6-touch-lcd-2.8.htm?aff_id=179888), thanks to @ApexDevelopment
+     * [x] Port to [Waveshare ESP32-S3 Touch Amoled 2.16¨](https://www.waveshare.com/esp32-s3-touch-amoled-2.16.htm?aff_id=179888), thanks to @cos2004
+     * [x] Port to [Heltec WiFi Lora Expansion kit V2](https://heltec.org/project/v4-r8-ex/) thanks to @valleytechsolutions
+     * [x] Port to [LCDwiki ES3C35P](https://www.lcdwiki.com/3.5inch_ESP32-S3_Display) thanks to @EnygmaINC
+     * [ ] Port to [Cerberus by 463n7.io](https://463n7.io/products/cerberus-development-board)
+
+* 3.0.0:
+     * [x] Port to [M5 Stack PaperDIY](https://shop.m5stack.com/products/paperdiy-complete-kit-esp32-s3?ref=Pirata)
+     * [x] Port to [Seeed Studio Wio Tracker L2 and L2 Pro](https://wiki.seeedstudio.com/meshtastic_wio_tracker_l2_intro/)
+     * [x] Port to [Elecrow ThinkNode M9"](https://www.elecrow.com/thinknode-m9-meshcore-communication-terminal-with-full-keyboard-2-4inch-lcd-esp32-s3-lr1110-gps-2300mah.html)
+     * [x] Port to [SeeedStudio XIAO ESP32C5](https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32C5-p-6609.html?sensecap_affiliate=dhriNBA&referring_service=link) on **Headless** environment
+     * [x] Port to [SeeedStudio XIAO 1.47'' Touch Display (ESP32-S3)](https://wiki.seeedstudio.com/getting_started_1.47_inch_touch_display_esp32s3/)
+     * [x] Port to [SeeedStudio XIAO ESP32S3 Plus](https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32S3-Plus-p-6361.html?sensecap_affiliate=dhriNBA&referring_service=link) on **Headless** environment
+     * [x] Port to [SeeedStudio reTerminal D1001 8"](https://www.seeedstudio.com/reTerminal-D1001-p-6729.html?sensecap_affiliate=dhriNBA&referring_service=link)
+     * [x] Port to [SeeedStudio reTerminal E1001 Monochrome e-Paper Display](https://www.seeedstudio.com/reTerminal-E1001-p-6534.html?sensecap_affiliate=dhriNBA&referring_service=link)
+     * [x] Port to [SeeedStudio SenseCAP Indicator](https://www.seeedstudio.com/SenseCAP-Indicator-D1L-for-Meshtastic-p-6304.html?sensecap_affiliate=dhriNBA&referring_service=link)
+     * [x] Port to [Waveshare ESP32-S3 2.06inch AMOLED Touch Watch](https://www.waveshare.com/esp32-s3-touch-amoled-2.06.htm?&aff_id=179888), thanks to @nevelate
+     * [x] Port to [Waveshare ESP32-S3 2.16inch AMOLED Touch](https://www.waveshare.com/esp32-s3-touch-amoled-2.16.htm?&aff_id=179888) (480x480, CO5300 + CST9220)
+     * [x] Port to [Waveshare ESP32-C5-Touch-LCD-3.5](https://www.waveshare.com/esp32-c5-touch-lcd-3.5.htm?&aff_id=179888)
+     * [x] Port to [ESP32-S3 ES3C28P 4.0"](https://www.lcdwiki.com/4.0inch_ESP32-S3_Display)
+     * [x] **BETA**: [XTeink X4 Pro](https://www.xteink.com/products/xteink-x4-pro-pocket-ereader) Validated UC8xxx display.
+     * [x] **Added** Changing Icon over battery bar on supported devices.
      * [x] **Added** Option to control bootscreen time (from 1 to 5 seconds).
      * [x] **Added** Option to disable starting Launcher from DeepSleep. Some e-ink firmwares (CrossInk, CrossPoint etc..)  use agressive deepsleep controls to save energy, and by default it used to trigger Launcher bootscreen, adding time to the device/firmware recovery. Now you can Disable this behaviour and trigger Launcher only on Power On reason. Use it with care, and in devices with exposed RST button, otherwise getting back to Launcher can be impossible on some devices
      * [x] **Added** Option to start Launcher when a button is pressed during a restart. This is a siruation where you will only see the Launcher bootscreen if you Turn on/Restart/recover from deepsleep the device if that configured button is pressed. Combined with the previous option it makes Launcher *stealthy*, and will only show up if you want. Boot Button can't be configured for this function, and it is available only on devices with GPIO driven buttons available (Touchscreen/keyboard/encoder only devices will not have this option)
+     * [x] **FIXED** Serial command now accept spaces on wifi SSID and Passwords using quotes `wifi add "My SSID Network" "my p@sSw0rd"` [issue](https://github.com/bmorcelli/Launcher/issues/454)
+     * [x] **FIXED** `Lilygo T-Watch Ultra` and `Lilygo T-Display S3 Amoled Plus` touchscreen
+     * [x] **FIXED** `M5Stack Tab5` OTA function randomly crashing.
+     * [x] **Changed** `M4Stack Paper Mono` display backend.
+
+<details>
+  <summary><h2>Older Changelogs</h2></summary>
 
 * 2.9.1:
      * [x] Fix **M5-Paper Mono** rendering and touch issues.
@@ -123,7 +181,7 @@ Things that need to be done in future updates
      * [x] Port to [Elecrow Crowpanel Advance ESP32-S3 5.0in](https://www.elecrow.com/crowpanel-advance-5-0-hmi-esp32-ai-display-800x480-ips-artificial-intelligent-touch-screen.html)
      * [x] Port to [Elecrow Crowpanel Advance ESP32-P4 7.0in](https://www.elecrow.com/crowpanel-advanced-7inch-esp32-p4-hmi-ai-display-1024x600-ips-touch-screen-with-wifi-6-compatible-with-arduino-lvgl-micropython.html)
      * [x] Port to [ESP32 E32R40T 4"](https://www.lcdwiki.com/4.0inch_ESP32-32E_Display)
-     * [x] Port to [SeeedStudio ReTerminal Sticky](https://www.seeedstudio.com/reTerminal-Sticky-p-6861.html), thaks to @limengdu
+     * [x] Port to [SeeedStudio ReTerminal Sticky](https://www.seeedstudio.com/reTerminal-Sticky-p-6861.html?sensecap_affiliate=dhriNBA&referring_service=link), thaks to @limengdu
      * [x] Port to [Waveshare-ESP32-C5-LCD-1.47](https://www.waveshare.com/wiki/ESP32-C5-LCD-1.47)
      * [x] Port to [Waveshare-ESP32-C6-LCD-1.47](https://www.waveshare.com/wiki/ESP32-C6-LCD-1.47)
      * [x] Port to [Waveshare-ESP32-C6-LCD-1.3](https://www.waveshare.com/wiki/ESP32-C6-LCD-1.47)
@@ -164,9 +222,6 @@ Things that need to be done in future updates
      * [x] Fix M5Stack PaperS3 touchscreen https://github.com/bmorcelli/Launcher/issues/338
      * [x] Fix WebUI OTA installation
      * [x] Added "dev" option to Reset Config and wifi credentials
-
-<details>
-  <summary><h2>Older Changelogs</h2></summary>
 
 * 2.7.2:
      * [x] Adjusted boot logic, now it works as it was before.

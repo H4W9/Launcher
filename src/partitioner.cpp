@@ -4,6 +4,7 @@
 #include "ble_bonds.h"
 #include "display.h"
 #include "esp_heap_caps.h"
+#include "hal/inputs/touch_gesture.h"
 #include "idf/idf_update.h"
 #include "idf/launcher_platform.h"
 #include "littlefs_patch.h"
@@ -53,7 +54,7 @@ bool confirmAction(const String &message) {
         {"Confirm", [&]() { confirmed = true; } },
         {"Cancel",  [&]() { confirmed = false; }},
     };
-    displayRedStripe(message);
+    displayRedStripe(message, getComplementaryColor(BGCOLOR), ALCOLOR, true, 8);
     loopOptions(confirmOptions);
     return confirmed;
 }
@@ -164,10 +165,16 @@ void drawRangeSlider(
 
     // Spread the three hints into left/centre/right columns so they
     // line up cleanly across the width (matches the touch footer layout).
+#if defined(LAUNCHER_ROUND_DISPLAY) // the bottom corners are off the glass: stack them
+    tft->drawCentreString("[Prev/Next move]", tftWidth / 2, tftHeight * 68 / 100, 1);
+    tft->drawCentreString("[Sel ok] [Esc cancel]", tftWidth / 2, tftHeight * 68 / 100 + LH * _fp + 4, 1);
+#else
     const int hintY = tftHeight - (LH * _fp + 8);
     tft->drawString("[Prev/Next move]", 8, hintY);
     tft->drawCentreString("[Sel ok]", tftWidth / 2, hintY, 1);
     tft->drawRightString("[Esc cancel]", tftWidth - 8, hintY, 1);
+#endif
+    tft->display(false); // canvas-backed panels show nothing until flushed
 }
 
 bool rangeSlider(
@@ -194,6 +201,10 @@ bool rangeSlider(
 
     int moveStart = -1;
     bool moveSelected = false;
+#if defined(HAS_TOUCH)
+    TouchDragScope drag; // the finger drags the nearest handle
+    uint32_t lastSlide = 0;
+#endif
 
     bool redraw = true;
     while (true) {
@@ -216,12 +227,22 @@ bool rangeSlider(
             const int confirmTop = barY + 14;
             const int confirmBottom = barY + 38;
 
-            if (touchY >= confirmTop && touchY <= confirmBottom) return true;
-            if (touchY >= sliderTop && touchY <= sliderBottom) {
+            const bool onBar = touchY >= sliderTop && touchY <= sliderBottom;
+            const bool slipped = !onBar && launcherMillis() - lastSlide < 300;
+            if (onBar || slipped) lastSlide = launcherMillis();
+            if (slipped) continue; // a drag that slipped off the bar must not confirm
+#if defined(LAUNCHER_ROUND_DISPLAY)
+            if (roundBackHit(touchX, touchY)) return false;
+#endif
+            if (!onBar && touchY >= confirmTop && touchY <= confirmBottom) return true;
+            if (onBar) {
+                const uint32_t oldStart = start, oldEnd = end;
+                const int oldMove = moveStart;
                 applySliderTouch(
                     touchX, minOffset, maxOffset, step, minSize, start, end, moveStart, moveSelected
                 );
-                redraw = true;
+                // A resting finger keeps reporting: only repaint when something changed.
+                if (start != oldStart || end != oldEnd || moveStart != oldMove) redraw = true;
                 continue;
             }
         }
@@ -312,19 +333,28 @@ String partitionRow(const LauncherPartitionEntry &entry) {
     row += String(entry.label);
     row += " ";
     row += partitionTypeName(entry);
-    row += "/";
-    row += partitionSubtypeName(entry);
-    row += " ofs=";
-    row += hex32(entry.offset);
-    row += " size=";
-    row += hex32(entry.size);
-    row += " (" + sizeText(entry.size) + ")";
+    // Keep the size visible without scrolling. Details shows the full layout.
+    row += " " + sizeText(entry.size);
     return row;
 }
 
+// Acknowledge screens: Sel or Esc dismisses them.
 void waitForSelectRelease() {
-    while (!check(SelPress)) yield();
+    tft->display(false); // canvas-backed panels show nothing until flushed
+#if defined(LAUNCHER_ROUND_DISPLAY) && defined(HAS_TOUCH)
+    // Round screens have no footer to tap for Sel: any tap will do.
+    while (!check(SelPress) && !check(EscPress) && !touchPoint.pressed) yield();
+    touchPoint.Clear();
+#else
+    while (!check(SelPress) && !check(EscPress)) yield();
+#endif
     while (check(SelPress)) yield();
+}
+
+void waitForDetailsExit() {
+    TouchFooter();
+    drawTouchEsc();
+    waitForSelectRelease();
 }
 
 void showPartitionDetails(const LauncherPartitionEntry &entry) {
@@ -350,8 +380,7 @@ void showPartitionDetails(const LauncherPartitionEntry &entry) {
         entry.flags,
         isProtectedPartition(entry)
     );
-    TouchFooter();
-    waitForSelectRelease();
+    waitForDetailsExit();
 }
 
 void showFreeRangeDetails(const LauncherPartitionRange &range) {
@@ -369,8 +398,7 @@ void showFreeRangeDetails(const LauncherPartitionRange &range) {
         range.size,
         range.offset + range.size
     );
-    TouchFooter();
-    waitForSelectRelease();
+    waitForDetailsExit();
 }
 
 int findEntryIndex(const LauncherPartitionTable &table, const LauncherPartitionEntry &target) {
@@ -382,6 +410,22 @@ int findEntryIndex(const LauncherPartitionTable &table, const LauncherPartitionE
         }
     }
     return -1;
+}
+
+String sanitizePartitionLabel(const String &value) {
+    String out;
+    for (size_t i = 0; i < value.length(); ++i) {
+        const char c = value.charAt(i);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+            c == '_' || c == '.') {
+            out += c;
+        } else if (c == ' ') {
+            out += '_';
+        }
+    }
+    out.trim();
+    if (out.length() > 15) out = out.substring(0, 15);
+    return out;
 }
 
 bool validateOrShow(const LauncherPartitionTable &table) {
@@ -398,6 +442,39 @@ bool compactOrShow(LauncherPartitionTable &table) {
     launcherConsolePrintf("Partition compact failed: %s\n", error.c_str());
     displayError(error.length() ? error : "Compact failed");
     return false;
+}
+
+bool renamePartitionEntry(LauncherPartitionTable &table, const LauncherPartitionEntry &target) {
+    int index = findEntryIndex(table, target);
+    if (index < 0) return false;
+    if (isProtectedPartition(table.entries[index])) {
+        displayError("Protected partition");
+        return false;
+    }
+
+    String currentLabel = String(target.label);
+    String newLabel = keyboard(currentLabel, 15, "Partition label");
+    newLabel = sanitizePartitionLabel(newLabel);
+    if (newLabel.isEmpty() || newLabel == String(KEY_ESCAPE)) return false;
+    if (newLabel == currentLabel) return false;
+
+    const LauncherPartitionEntry *duplicate = launcherPartitionFindByLabel(table, newLabel.c_str());
+    if (duplicate && duplicate->offset != target.offset) {
+        displayError("Label already in use");
+        return false;
+    }
+
+    LauncherPartitionTable edited = table;
+    if (!launcherPartitionRenameEntryByOffset(edited, target.offset, newLabel)) {
+        displayError("Rename failed");
+        return false;
+    }
+    if (!validateOrShow(edited)) return false;
+    if (!compactOrShow(edited)) return false;
+
+    table = edited;
+    displayMsg("Partition renamed");
+    return true;
 }
 
 bool editPartitionSize(LauncherPartitionTable &table, const LauncherPartitionEntry &target) {
@@ -747,28 +824,34 @@ void partList() {
                          entry.isData() ? findAppNumByPartitionLabel(String(entry.label)) : String();
                      std::vector<Option> entryOptions = {};
                      entryOptions.push_back({"Details", [&]() { selected = 0; }});
-                     if (entry.isData()) {
-                         if (linkedAppNum.isEmpty())
+                     // File association, backup and restore all need an SD card.
+                     if (sdcardMounted) {
+                         if (entry.isData() && linkedAppNum.isEmpty())
                              entryOptions.push_back({"Associate to Bin", [&]() { selected = 7; }});
-                         entryOptions.push_back({"Backup", [&]() { selected = 5; }});
-                         entryOptions.push_back({"Restore data", [&]() { selected = 6; }});
+                         if (entry.isData() || entry.isApp())
+                             entryOptions.push_back({"Backup", [&]() { selected = 5; }});
+                         if (entry.isData())
+                             entryOptions.push_back({"Restore data", [&]() { selected = 6; }});
                      }
                      if (!isProtectedPartition(entry)) {
-                         entryOptions.push_back({"Edit Size", [&]() { selected = 1; }});
-                         entryOptions.push_back({"Remove", [&]() { selected = 2; }});
-                         entryOptions.push_back({"Format", [&]() { selected = 3; }});
+                         entryOptions.push_back({"Rename", [&]() { selected = 1; }});
+                         entryOptions.push_back({"Edit Size", [&]() { selected = 2; }});
+                         entryOptions.push_back({"Remove", [&]() { selected = 3; }});
+                         entryOptions.push_back({"Format", [&]() { selected = 4; }});
                      }
-                     entryOptions.push_back({"Back", [&]() { selected = 4; }});
+                     entryOptions.push_back({"Back", [&]() { selected = 9; }});
                      loopOptions(entryOptions);
                      if (selected == 0) showPartitionDetails(entry);
                      else if (selected == 1) {
-                         if (editPartitionSize(table, entry)) dirty = true;
+                         if (renamePartitionEntry(table, entry)) dirty = true;
                      } else if (selected == 2) {
-                         if (removePartition(table, entry)) dirty = true;
+                         if (editPartitionSize(table, entry)) dirty = true;
                      } else if (selected == 3) {
+                         if (removePartition(table, entry)) dirty = true;
+                     } else if (selected == 4) {
                          formatPartition(entry, dirty);
                      } else if (selected == 5) {
-                         if (!linkedAppNum.isEmpty()) {
+                         if (entry.isData() && !linkedAppNum.isEmpty()) {
                              String typeName = dataSubtypeName(entry.subtype);
                              String path = backupPartition(linkedAppNum, entry.label, typeName.c_str());
                              if (path.isEmpty()) {
@@ -815,11 +898,7 @@ void partList() {
 
         for (const LauncherPartitionRange &range : launcherPartitionFreeRanges(table)) {
             if (range.size == 0) continue;
-            String row = "  FREE ofs=";
-            row += hex32(range.offset);
-            row += " size=";
-            row += hex32(range.size);
-            row += " (" + sizeText(range.size) + ")";
+            String row = "  FREE " + sizeText(range.size) + " @ " + hex32(range.offset);
             partitionOptions.push_back(
                 {row,
                  [&table, &dirty, range]() {
@@ -902,34 +981,49 @@ void dumpPartition(const char *partitionLabel, const char *outputPath) {
     const esp_partition_t *partition =
         esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, partitionLabel);
     if (partition == NULL) {
+        partition =
+            esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, partitionLabel);
+    }
+    if (partition == NULL) {
         launcherConsolePrintf("Partição %s não encontrada\n", partitionLabel);
+        displayError("Partition not found");
         return;
     }
 
-    setupSdCard();
+    if (!setupSdCard()) {
+        displayError("No SD card");
+        return;
+    }
     if (!SDM.exists("/bkp")) SDM.mkdir("/bkp");
 
     String output = outputPath;
     output += ".bin";
-    int i = 0;
-    while (SDM.exists(output)) {
-        i++;
-        output = String(outputPath) + String(i) + ".bin";
+    if (partition->type == ESP_PARTITION_TYPE_APP && SDM.exists(output)) {
+        if (!confirmAction("Overwrite existing file?")) return;
+    } else {
+        int i = 0;
+        while (SDM.exists(output)) {
+            i++;
+            output = String(outputPath) + String(i) + ".bin";
+        }
     }
 
     File outputFile = SDM.open(output.c_str(), FILE_WRITE, true);
     if (!outputFile) {
         launcherConsolePrintf("Falha ao abrir o arquivo %s no cartão SD\n", outputPath);
+        displayError("Can't open file");
         return;
     }
 
-    launcherConsolePrintf("Iniciando dump da partição %s para o arquivo %s\n", partitionLabel, outputPath);
+    launcherConsolePrintf(
+        "Iniciando dump da partição %s para o arquivo %s\n", partitionLabel, output.c_str()
+    );
 
     const size_t bufferSize = 1024; // Ajuste conforme necessário
     uint8_t buffer[1024];
     size_t bytesToRead = 0;
     esp_err_t result;
-    progressHandler(0, 500);
+    progressHandler(0, partition->size);
     displayRedStripe("Backing up");
     for (size_t offset = 0; offset < partition->size; offset += bufferSize) {
         bytesToRead = (offset + bufferSize > partition->size) ? (partition->size - offset) : bufferSize;
@@ -942,15 +1036,28 @@ void dumpPartition(const char *partitionLabel, const char *outputPath) {
                 result
             );
             outputFile.close();
+            SDM.remove(output);
+            displayError("Backup failed");
             return;
         }
-        outputFile.write(buffer, bytesToRead);
-        progressHandler(int(offset + bufferSize), partition->size);
+        if (outputFile.write(buffer, bytesToRead) != bytesToRead) {
+            outputFile.close();
+            SDM.remove(output);
+            displayError("Backup failed");
+            return;
+        }
+        progressHandler(offset + bytesToRead, partition->size);
     }
     outputFile.close();
     displayMsg("    Complete!    ");
     displayMsg(output);
-    launcherConsolePrintf("Dump da partição %s para o arquivo %s concluído\n", partitionLabel, outputPath);
+    launcherConsolePrintf(
+        "Dump da partição %s para o arquivo %s concluído\n", partitionLabel, output.c_str()
+    );
+
+    // An APP partition dump is a standalone firmware copy; only data dumps can be
+    // attached into another firmware image.
+    if (partition->type == ESP_PARTITION_TYPE_APP) return;
 
     bool attach = false;
     options = {
@@ -987,11 +1094,6 @@ void restorePartition(const char *partitionLabel) {
 
 #define TAG "Partitioneer"
 
-#if CONFIG_IDF_TARGET_ESP32P4
-#define TARGET_PARTITION ESP_PARTITION_SUBTYPE_APP_FACTORY
-#else
-#define TARGET_PARTITION ESP_PARTITION_SUBTYPE_APP_TEST
-#endif
 // Função principal
 void partitionCrawler() {
     const esp_partition_t *running_partition = esp_ota_get_running_partition();
@@ -1000,35 +1102,42 @@ void partitionCrawler() {
         return;
     }
 
-    if (running_partition->subtype == TARGET_PARTITION) {
-        ESP_LOGI(
-            TAG,
-            "Running partition is %s partition, no action taken",
-            TARGET_PARTITION == ESP_PARTITION_SUBTYPE_APP_TEST ? "TEST" : "FACTORY"
-        );
+    const esp_partition_t *test_partition =
+        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, NULL);
+#if CONFIG_IDF_TARGET_ESP32P4
+    // P4 boards flashed with an older table have the Launcher in a FACTORY slot. P4 only: on other chips
+    // a FACTORY app isn't the Launcher and must not be overwritten.
+    if (test_partition == NULL) {
+        test_partition =
+            esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
+    }
+#endif
+
+    if (test_partition != NULL && running_partition->address == test_partition->address) {
+        ESP_LOGI(TAG, "Running from the Launcher partition, no action taken");
         return;
     }
 
     displayRedStripe("Updating...");
-
-    const esp_partition_t *test_partition =
-        esp_partition_find_first(ESP_PARTITION_TYPE_APP, TARGET_PARTITION, NULL);
 
     if (test_partition == NULL) {
         ESP_LOGE(TAG, "Failed to find test partition");
         return;
     }
 
-    ESP_LOGI(TAG, "Erasing test partition");
-    if (!launcherUpdateErasePartition(test_partition)) {
-        ESP_LOGE(TAG, "Failed to erase test partition");
+    // This Launcher may be bigger than the slot in the table it was installed under. Nothing is erased
+    // unless it fits; otherwise it keeps running from the OTA partition.
+    const uint32_t imageSize = launcherUpdateAppImageSize(running_partition);
+    if (imageSize == 0 ||
+        !launcherUpdateRepairPartitionTable(running_partition->address, test_partition, imageSize, true)) {
+        displayError("Use M5Burner!");
         return;
     }
 
     ESP_LOGI(TAG, "Copying running partition to test partition");
     progressHandler(0, 500);
     displayRedStripe("Launcher Update");
-    if (!launcherUpdateCopyPartition(running_partition, test_partition, progressHandler)) {
+    if (!launcherUpdateCopyApp(running_partition, test_partition->address, imageSize, progressHandler)) {
         ESP_LOGE(TAG, "Failed to copy partition data");
         displayError("Use M5Burner!");
         return;
@@ -1036,7 +1145,9 @@ void partitionCrawler() {
 
     bool removedRunningOta = false;
     displayRedStripe("Updating table");
-    if (!launcherUpdateRepairPartitionTable(running_partition->address, &removedRunningOta)) {
+    if (!launcherUpdateRepairPartitionTable(
+            running_partition->address, test_partition, imageSize, false, &removedRunningOta
+        )) {
         displayError("Partition fix failed");
         return;
     }

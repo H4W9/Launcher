@@ -29,7 +29,10 @@ static void configurePin(int8_t pin, bool pullup) {
     else launcherGpioInput(pin);
 }
 
-static bool pressed(int8_t pin) { return pin >= 0 && launcherGpioRead(pin) == LOW; }
+static bool pressed(int8_t pin, bool activeHigh = false) {
+    if (pin < 0) return false;
+    return activeHigh ? launcherGpioRead(pin) == HIGH : launcherGpioRead(pin) == LOW;
+}
 
 void hal_buttons_init(const DeviceButtons &cfg, uint8_t count) {
     configurePin(cfg.btn1, cfg.pullup);
@@ -44,7 +47,7 @@ void hal_buttons_init(const DeviceButtons &cfg, uint8_t count) {
     if (count >= 6) configurePin(cfg.btn6, cfg.pullup);
 }
 
-void hal_buttons_init_2(const DeviceButtons &cfg, uint16_t long_press_ms) {
+void hal_buttons_init_2(const DeviceButtons &cfg, uint16_t long_press_ms, bool btn2ActiveHigh) {
 #if defined(BUTTONS_IDF_COMPONENT)
     button_config_t btn1Cfg = {
         .type = BUTTON_TYPE_GPIO,
@@ -56,7 +59,7 @@ void hal_buttons_init_2(const DeviceButtons &cfg, uint16_t long_press_ms) {
         .type = BUTTON_TYPE_GPIO,
         .long_press_time = long_press_ms,
         .short_press_time = 120,
-        .gpio_button_config = {.gpio_num = cfg.btn2, .active_level = 0},
+        .gpio_button_config = {.gpio_num = cfg.btn2, .active_level = btn2ActiveHigh},
     };
     hal2Btn1 = new Button(btn1Cfg);
     hal2Btn1->attachSingleClickEventCb(&hal2OnBtn1Click, nullptr);
@@ -70,6 +73,7 @@ void hal_buttons_init_2(const DeviceButtons &cfg, uint16_t long_press_ms) {
 #else
     (void)cfg;
     (void)long_press_ms;
+    (void)btn2ActiveHigh;
 #endif
 }
 
@@ -121,7 +125,7 @@ void hal_buttons_poll_1(const DeviceButtons &cfg) {
         pendingNextPress = false;
     }
 
-    bool buttonDown = pressed(cfg.btn1);
+    bool buttonDown = pressed(cfg.btn1, cfg.activeHigh);
 
     if (buttonDown && !buttonWasDown) {
         buttonWasDown = true;
@@ -190,9 +194,9 @@ void hal_buttons_poll_3(const DeviceButtons &cfg) {
     static unsigned long tm = 0;
     if (launcherMillis() - tm < 200 && !LongPress) return;
 
-    bool prev = pressed(cfg.btn1);
-    bool next = pressed(cfg.btn2);
-    bool sel = pressed(cfg.btn3);
+    bool prev = pressed(cfg.btn1, cfg.activeHigh);
+    bool next = pressed(cfg.btn2, cfg.activeHigh);
+    bool sel = pressed(cfg.btn3, cfg.activeHigh);
 
     bool anyPressed = prev || next || sel;
     if (anyPressed) tm = launcherMillis();
@@ -210,11 +214,11 @@ void hal_buttons_poll_5(const DeviceButtons &cfg) {
     static unsigned long tm = 0;
     if (launcherMillis() - tm < 200 && !LongPress) return;
 
-    bool prev = pressed(cfg.btn1);
-    bool next = pressed(cfg.btn2);
-    bool up = pressed(cfg.btn3);
-    bool down = pressed(cfg.btn4);
-    bool sel = pressed(cfg.btn5);
+    bool prev = pressed(cfg.btn1, cfg.activeHigh);
+    bool next = pressed(cfg.btn2, cfg.activeHigh);
+    bool up = pressed(cfg.btn3, cfg.activeHigh);
+    bool down = pressed(cfg.btn4, cfg.activeHigh);
+    bool sel = pressed(cfg.btn5, cfg.activeHigh);
 
     if (!(prev || next || up || down || sel)) return;
     tm = launcherMillis();
@@ -233,22 +237,29 @@ void hal_buttons_poll_5(const DeviceButtons &cfg) {
 }
 
 void hal_buttons_poll_6(const DeviceButtons &cfg, bool esc_on_combo_too) {
+    bool prev = pressed(cfg.btn1, cfg.activeHigh);
+    bool next = pressed(cfg.btn2, cfg.activeHigh);
+    bool esc = pressed(cfg.btn6, cfg.activeHigh) || (esc_on_combo_too && prev && next);
+    hal_buttons_apply_6(
+        prev,
+        next,
+        pressed(cfg.btn3, cfg.activeHigh),
+        pressed(cfg.btn4, cfg.activeHigh),
+        pressed(cfg.btn5, cfg.activeHigh),
+        esc
+    );
+}
+
+void hal_buttons_apply_6(bool prev, bool next, bool up, bool down, bool sel, bool esc) {
     static unsigned long tm = 0;
     if (launcherMillis() - tm < 200 && !LongPress) return;
-
-    bool prev = pressed(cfg.btn1);
-    bool next = pressed(cfg.btn2);
-    bool up = pressed(cfg.btn3);
-    bool down = pressed(cfg.btn4);
-    bool sel = pressed(cfg.btn5);
-    bool esc = pressed(cfg.btn6);
 
     if (!(prev || next || up || down || sel || esc)) return;
     tm = launcherMillis();
     if (!wakeUpScreen()) AnyKeyPress = true;
     else return;
 
-    if (esc || (esc_on_combo_too && prev && next)) {
+    if (esc) {
         EscPress = true;
         return;
     }

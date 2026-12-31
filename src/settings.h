@@ -12,6 +12,7 @@ config.conf JSON structure
       "rot": 1,
       "onlyBins":1,
       "noDotFiles":1,
+      "shrinkToFit":1,
       "bright":100,
       "askSpiffs":1,
       "bootToApp":1,
@@ -23,12 +24,7 @@ config.conf JSON structure
       "ALCOLOR":63488,
       "even":13029,
       "odd": 12485,
-      "wifi":[
-         {
-            "ssid":"myNetSSID",
-            "pwd":"myNetPwd",
-         },
-      ]
+      "wifi": []
    }
 ]
 
